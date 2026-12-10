@@ -9,13 +9,16 @@ const fs = require('fs');
 const path = require('path');
 const verification = require('./verification');
 const { TRACKED_SUBURBS } = require('./data/tracked-suburbs');
+const { NEW_BUILD } = require('./data/new-build');
 
+// A listed home is stale only after more than this many days. 60 means day 61.
 const MIN_DAYS = 60;
 
 const BASE = 'https://www.oneroof.co.nz';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+// OneRoof puts this many homes on a search page. It is not a cap. The scan
+// keeps going until the page is short or the reported total is reached.
 const PAGE_SIZE = 40;
-const MAX_PAGES = 30;
 const TZ = 'Pacific/Auckland';
 
 const SUFFIX = {
@@ -424,14 +427,25 @@ CREATE INDEX IF NOT EXISTS oneroof_price_history_listing ON oneroof_price_histor
   ensureColumn(db, 'oneroof_listings', 'reinz_checked_at', 'TEXT');
   ensureColumn(db, 'oneroof_listings', 'owner_name', 'TEXT');
   ensureColumn(db, 'oneroof_listings', 'tracked_as', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'new_house', 'INTEGER');
+  ensureColumn(db, 'oneroof_listings', 'listing_text', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'build_year', 'INTEGER');
+  ensureColumn(db, 'oneroof_listings', 'excluded_reason', 'TEXT');
   const now = aucklandIso(new Date());
   db.prepare(`UPDATE oneroof_runs SET status='interrupted', finished_at=?, message=? WHERE status='running'`)
     .run(now, 'Server restarted before the collection finished');
+  refreshExclusions(db);
   refreshTrackedLabels(db);
 }
 
+function refreshExclusions(db, now = new Date()) {
+  const rows = db.prepare('SELECT * FROM oneroof_listings').all();
+  const set = db.prepare('UPDATE oneroof_listings SET excluded_reason=? WHERE url=?');
+  for (const row of rows) set.run(newBuildReason(row, now), row.url);
+}
+
 function refreshTrackedLabels(db) {
-  const rows = db.prepare('SELECT url, street, suburb, outcome, disappeared_at, market_time, sale_id, agent_check, reinz_check FROM oneroof_listings').all();
+  const rows = db.prepare('SELECT url, street, suburb, outcome, disappeared_at, market_time, sale_id, agent_check, reinz_check, excluded_reason FROM oneroof_listings').all();
   const setLabel = db.prepare('UPDATE oneroof_listings SET tracked_as=? WHERE url=?');
   const requeue = db.prepare(`UPDATE oneroof_listings
     SET outcome='checking', agent_check='pending', reinz_check='pending' WHERE url=?`);
@@ -444,10 +458,10 @@ function refreshTrackedLabels(db) {
   for (const row of rows) {
     const label = labelForListing(row.street, row.suburb);
     setLabel.run(label, row.url);
+    if (row.excluded_reason) continue;
     if (row.outcome === 'sold' && row.sale_id && !row.reinz_check) noteSold.run(nowIso, row.url);
     if (row.outcome !== 'withdrawn' || row.agent_check || row.reinz_check) continue;
-    const days = daysOnMarket(row.market_time, new Date());
-    if (label && row.disappeared_at && days != null && days >= MIN_DAYS) requeue.run(row.url);
+    if (label && row.disappeared_at) requeue.run(row.url);
     else park.run(row.url);
   }
 }
@@ -463,6 +477,65 @@ function derivedOutcome(row) {
 
 function clipText(value, max) {
   return String(value || '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function textHay(value) {
+  return fold(value).replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function hasPhrase(haystack, phrase) {
+  const needle = textHay(phrase);
+  if (!needle) return false;
+  return ` ${haystack} `.includes(` ${needle} `);
+}
+
+function listingCopy(raw) {
+  const parts = [raw && raw.teaser, raw && raw.brief, raw && raw.headline, raw && raw.summary, raw && raw.description, raw && raw.listing_text];
+  return parts.filter(part => typeof part === 'string' && part.trim()).map(part => decodeEntities(part).replace(/\s+/g, ' ').trim()).join(' ').slice(0, 2000) || null;
+}
+
+function buildYearOf(raw) {
+  if (!raw) return null;
+  for (const key of ['build_year', 'yearBuilt', 'builtYear', 'buildYear']) {
+    const year = intOrNull(raw[key]);
+    if (year && year >= 1900 && year <= 2100) return year;
+  }
+  return null;
+}
+
+function isNewHouseFlag(raw) {
+  if (!raw) return false;
+  const flag = raw.new_house != null ? raw.new_house : raw.newHouse;
+  return flag === true || flag === 1 || flag === 'true' || flag === '1';
+}
+
+// Null when the home is an existing house. A string is the reason it is a new build.
+function newBuildReason(row, now = new Date()) {
+  if (!row) return null;
+  if (isNewHouseFlag(row)) return 'OneRoof new house flag';
+  const typeHay = textHay([row.category, row.listing_type].filter(Boolean).join(' '));
+  for (const type of NEW_BUILD.propertyTypes) {
+    if (hasPhrase(typeHay, type)) return `Property type says ${type}`;
+  }
+  const copy = textHay([row.listing_text, row.teaser, row.brief, row.price_bold, row.price_light].filter(Boolean).join(' '));
+  for (const keyword of NEW_BUILD.keywords) {
+    if (hasPhrase(copy, keyword)) return `Listing text says "${keyword}"`;
+  }
+  const year = buildYearOf(row);
+  const thisYear = +aucklandParts(now).year;
+  if (year && year >= thisYear - NEW_BUILD.recentYears && year <= thisYear + 1) return `Build year ${year}`;
+  const office = textHay(row.office_name);
+  for (const name of NEW_BUILD.builders) {
+    if (hasPhrase(office, name)) return `Office is a builder or developer (${name})`;
+  }
+  for (const word of NEW_BUILD.officeWords) {
+    if (hasPhrase(office, word)) return `Office name says ${word}`;
+  }
+  return null;
+}
+
+function staleListed(days) {
+  return days != null && days > MIN_DAYS;
 }
 
 function writeOutcome(db, url) {
@@ -603,6 +676,9 @@ function recordFrom(raw, refs) {
     office_name: office && typeof office === 'object' && office.name ? String(office.name) : null,
     lat: raw.lat == null ? null : String(raw.lat),
     lng: raw.lng == null ? null : String(raw.lng),
+    new_house: isNewHouseFlag(raw) ? 1 : 0,
+    listing_text: listingCopy(raw),
+    build_year: buildYearOf(raw),
   };
 }
 
@@ -696,7 +772,8 @@ function saveSuburb(db, listings, opts) {
     market_time, first_seen, last_seen, disappeared_at, outcome,
     address_key, suburb_key, avm, avm_low, avm_high, rv, avm_confidence,
     agent_names, agent_phones, office_name, price_cut, price_cut_from, price_cut_to,
-    sale_id, sale_price, sale_date, lat, lng, tracked_as
+    sale_id, sale_price, sale_date, lat, lng, tracked_as,
+    new_house, listing_text, build_year, excluded_reason
   ) VALUES (
     @url, @listing_code, @uid, @slug, @street, @suburb, @district, @region, @search_slug,
     @category, @listing_type, @bedrooms, @bathrooms, @carspaces, @land_area, @floor_area,
@@ -704,7 +781,8 @@ function saveSuburb(db, listings, opts) {
     @market_time, @first_seen, @last_seen, NULL, 'listed',
     @address_key, @suburb_key, @avm, @avm_low, @avm_high, @rv, @avm_confidence,
     @agent_names, @agent_phones, @office_name, @price_cut, @price_cut_from, @price_cut_to,
-    NULL, NULL, NULL, @lat, @lng, @tracked_as
+    NULL, NULL, NULL, @lat, @lng, @tracked_as,
+    @new_house, @listing_text, @build_year, @excluded_reason
   ) ON CONFLICT(url) DO UPDATE SET
     listing_code=excluded.listing_code, uid=excluded.uid, slug=excluded.slug,
     street=excluded.street, suburb=excluded.suburb, district=excluded.district, region=excluded.region,
@@ -722,6 +800,9 @@ function saveSuburb(db, listings, opts) {
     office_name=excluded.office_name, price_cut=excluded.price_cut, price_cut_from=excluded.price_cut_from,
     price_cut_to=excluded.price_cut_to, sale_id=NULL, sale_price=NULL, sale_date=NULL, lat=excluded.lat, lng=excluded.lng,
     tracked_as=excluded.tracked_as,
+    new_house=excluded.new_house, listing_text=COALESCE(excluded.listing_text, oneroof_listings.listing_text),
+    build_year=COALESCE(excluded.build_year, oneroof_listings.build_year),
+    excluded_reason=excluded.excluded_reason,
     agent_check=NULL, agent_source=NULL, agent_note=NULL, agent_checked_at=NULL,
     reinz_check=NULL, reinz_source=NULL, reinz_note=NULL, reinz_checked_at=NULL`);
   const snap = db.prepare(`INSERT INTO oneroof_snapshots (
@@ -763,6 +844,10 @@ function saveSuburb(db, listings, opts) {
         address_key: addressKey(rec.street, rec.suburb),
         suburb_key: canonSuburb(rec.suburb),
         tracked_as: labelForListing(rec.street, rec.suburb),
+        new_house: rec.new_house ? 1 : 0,
+        listing_text: rec.listing_text || null,
+        build_year: rec.build_year || null,
+        excluded_reason: newBuildReason(rec, now),
         ...cut,
       });
       snap.run(
@@ -773,7 +858,7 @@ function saveSuburb(db, listings, opts) {
     }
     let disappeared = 0;
     if (opts.complete !== false) {
-      const missing = db.prepare(`SELECT url, street, suburb, market_time, outcome, tracked_as FROM oneroof_listings
+      const missing = db.prepare(`SELECT url, street, suburb, market_time, outcome, tracked_as, excluded_reason FROM oneroof_listings
         WHERE search_slug=? AND disappeared_at IS NULL AND url NOT IN (SELECT url FROM opp_seen)`).all(searchSlug);
       const markSeenGone = db.prepare('UPDATE oneroof_listings SET disappeared_at=? WHERE url=?');
       const queueCheck = db.prepare(`UPDATE oneroof_listings
@@ -781,10 +866,9 @@ function saveSuburb(db, listings, opts) {
         WHERE url=?`);
       const markLeft = db.prepare(`UPDATE oneroof_listings SET disappeared_at=?, outcome='left' WHERE url=?`);
       for (const row of missing) {
-        const days = daysOnMarket(row.market_time, now);
         const inScope = row.tracked_as || labelForListing(row.street, row.suburb);
         if (row.outcome === 'sold') markSeenGone.run(nowIso, row.url);
-        else if (inScope && days != null && days >= MIN_DAYS) queueCheck.run(nowIso, row.url);
+        else if (inScope && !row.excluded_reason) queueCheck.run(nowIso, row.url);
         else markLeft.run(nowIso, row.url);
         absent.run(row.url, snapDate, row.suburb);
         disappeared++;
@@ -811,7 +895,7 @@ function needsDetail(row, now = new Date()) {
   if ((row.price_text_at_fetch || '') !== displayText(row)) return true;
   const stale = now.getTime() - fetchedAt >= DETAIL_STALE_MS;
   const days = daysOnMarket(row.market_time, now);
-  const interesting = (days != null && days >= 60) || row.asking_price == null;
+  const interesting = staleListed(days) || row.asking_price == null;
   return stale && interesting;
 }
 
@@ -831,13 +915,17 @@ function saveDetail(db, rec, opts) {
     avm=COALESCE(?, avm), avm_low=COALESCE(?, avm_low), avm_high=COALESCE(?, avm_high),
     rv=COALESCE(?, rv), avm_confidence=COALESCE(?, avm_confidence),
     agent_names=COALESCE(?, agent_names), agent_phones=COALESCE(?, agent_phones), office_name=COALESCE(?, office_name),
-    price_cut=?, price_cut_from=?, price_cut_to=?
+    price_cut=?, price_cut_from=?, price_cut_to=?,
+    new_house=?, listing_text=COALESCE(?, listing_text), build_year=COALESCE(?, build_year),
+    excluded_reason=?
     WHERE url=?`).run(
     rec.price_bold, rec.price_light, asking,
     search, nowIso, displayText(rec),
     rec.avm, rec.avm_low, rec.avm_high, rec.rv, rec.avm_confidence,
     rec.agent_names, rec.agent_phones, rec.office_name,
     cut.price_cut, cut.price_cut_from, cut.price_cut_to,
+    rec.new_house ? 1 : 0, rec.listing_text || null, rec.build_year || null,
+    newBuildReason(rec, opts.now || new Date()),
     rec.url
   );
   const existingSnap = db.prepare('SELECT 1 AS n FROM oneroof_snapshots WHERE url=? AND snapshot_date=?').get(rec.url, snapDate);
@@ -914,7 +1002,7 @@ function reasonFor(row) {
   } else {
     if (row.days >= 300) bits.push('Still listed after 300+ days - approach with a fresh plan');
     else if (row.days >= 90) bits.push('Still listed after 90+ days - approach with a fresh plan');
-    else if (row.days >= 60) bits.push('Still listed after 60 days - worth a conversation');
+    else if (staleListed(row.days)) bits.push('Still listed after more than 60 days - worth a conversation');
     if (row.direction === 'down' && row.change_from != null && row.change_to != null) {
       const label = row.change_field === 'price_search' ? 'Search price' : 'Asking';
       bits.push(`${label} dropped from ${formatMoney(row.change_from)} to ${formatMoney(row.change_to)}`);
@@ -1020,7 +1108,7 @@ function shape(row, now, events) {
 
 function matchesType(row, type) {
   if (!type) return true;
-  if (type === '60-89') return row.outcome === 'listed' && row.days != null && row.days >= 60 && row.days < 90;
+  if (type === '60-89') return row.outcome === 'listed' && staleListed(row.days) && row.days < 90;
   if (type === '90+') return row.outcome === 'listed' && row.days != null && row.days >= 90;
   if (type === '300+') return row.outcome === 'listed' && row.days != null && row.days >= 300;
   if (type === 'withdrawn') return row.outcome === 'withdrawn';
@@ -1111,12 +1199,24 @@ function priceHistory(db, url, now = new Date()) {
 }
 
 function chaseRow(row, now) {
+  if (row.excluded_reason || newBuildReason(row, now)) return false;
   if (!row.tracked_as && !labelForListing(row.street, row.suburb)) return false;
   const outcome = derivedOutcome(row);
   if (outcome === 'sold' || outcome === 'withdrawn' || outcome === 'checking') return true;
   if (outcome !== 'listed') return false;
-  const days = daysOnMarket(row.market_time, now);
-  return days != null && days >= MIN_DAYS;
+  return staleListed(daysOnMarket(row.market_time, now));
+}
+
+function exclusionSummary(db) {
+  const rows = db.prepare(`SELECT excluded_reason FROM oneroof_listings
+    WHERE excluded_reason IS NOT NULL AND tracked_as IS NOT NULL`).all();
+  const counts = new Map();
+  for (const row of rows) counts.set(row.excluded_reason, (counts.get(row.excluded_reason) || 0) + 1);
+  return {
+    count: rows.length,
+    label: 'new build',
+    reasons: [...counts.entries()].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason)),
+  };
 }
 
 function groupsOf(rows) {
@@ -1166,6 +1266,7 @@ function queryOpportunities(db, filters = {}, now = new Date()) {
     suburbs: TRACKED_SUBURBS.map(row => row.name),
     districts: uniqueSorted(all.map(r => r.district)),
     categories: uniqueSorted(all.map(r => r.category)),
+    excluded: exclusionSummary(db),
     run,
   };
 }
@@ -1530,7 +1631,7 @@ async function collectSuburb(db, suburb, ctx) {
   let totals = null;
   let pages = 0;
   const want = normaliseSuburb(suburb.suburb);
-  for (let page = 1; page <= MAX_PAGES; page++) {
+  for (let page = 1; ; page++) {
     if (ctx.polite) await ctx.polite();
     const url = `${BASE}/search/houses-for-sale/${suburb.slug}_page_${page}`;
     ctx.log(`[opportunities] GET ${url}`);
@@ -1725,6 +1826,7 @@ function outreachPayload(db, now = new Date()) {
   return {
     outreach: rows.filter(row => row.outcome === 'withdrawn').map(withNote),
     checking: rows.filter(row => row.outcome === 'checking').map(withNote),
+    excluded: exclusionSummary(db),
   };
 }
 
@@ -1833,6 +1935,7 @@ function saveAgentCheck(db, url, result, nowIso) {
 async function reviewLeaves(db, ctx) {
   const pending = db.prepare(`SELECT * FROM oneroof_listings
     WHERE disappeared_at IS NOT NULL AND tracked_as IS NOT NULL
+      AND excluded_reason IS NULL
       AND reinz_check IS NOT NULL
       AND (agent_check IS NULL OR agent_check='pending' OR agent_check='inconclusive')`).all();
   if (!pending.length) return { checked: 0, sold: 0 };
@@ -2091,6 +2194,9 @@ if (require.main === module) {
 
 module.exports = {
   MIN_DAYS,
+  NEW_BUILD,
+  newBuildReason,
+  staleListed,
   loadSuburbs,
   trackedSuburbs,
   labelForListing,

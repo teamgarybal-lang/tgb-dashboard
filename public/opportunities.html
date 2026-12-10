@@ -12,10 +12,11 @@
 <div class="wrap wide wider opp">
  <div class="card">
   <div class="row" style="justify-content:space-between">
-   <h2 style="margin:0">60+ days on OneRoof</h2>
+   <h2 style="margin:0">Existing houses</h2>
    <button id="runBtn" onclick="runNow()">Run now</button>
   </div>
-  <p class="muted">Active listings in the tracked suburbs that have been on OneRoof for 60 days or more, in bands of 60–89, 90+ and 300+ days. The daily read is about 5:00am New Zealand time. Run now uses the same list. Homes outside that list are not scanned or shown. A home that leaves OneRoof is Checking until the agent-site check and the REINZ check are both done. It is withdrawn confirmed only when neither check shows a sale.</p>
+  <p class="muted">Existing houses in the tracked suburbs that are withdrawn, or have been on OneRoof for more than 60 days (61–89, 90+ and 300+). New builds are left out. The daily read is about 5:00am New Zealand time. Run now uses the same list. Homes outside that list are not scanned or shown. A home that leaves OneRoof is Checking until the agent-site check and the REINZ check are both done. It is withdrawn confirmed only when neither check shows a sale.</p>
+  <p class="muted" id="excluded"></p>
   <div id="runBox" class="hint">No collection yet.</div>
   <div class="err" id="runErr"></div>
  </div>
@@ -31,7 +32,7 @@
    <div><label for="fDistrict">District</label><select id="fDistrict"><option value="">All districts</option></select></div>
    <div><label for="fType">Opportunity</label><select id="fType">
     <option value="">All tracked listings</option>
-    <option value="60-89">60–89 days</option>
+    <option value="60-89">61–89 days</option>
     <option value="90+">90+ days</option>
     <option value="300+">300+ days</option>
     <option value="checking">Checking</option>
@@ -109,7 +110,7 @@ function filters(){return {suburb:$('#fSuburb').value,district:$('#fDistrict').v
 function query(){const q=new URLSearchParams();const f=filters();Object.entries(f).forEach(([k,v])=>{if(v!==''&&v!=null)q.set(k,v)});return q.toString()}
 function fill(sel,values,label){const keep=sel.value;sel.innerHTML=`<option value="">${label}</option>`+values.map(v=>`<option value="${esc(v)}">${esc(v)}</option>`).join('');sel.value=values.includes(keep)?keep:''}
 function renderCards(){const c=D.cards||{};const items=[
- ['60-89',c.d60,'60–89 days','Still listed'],
+ ['60-89',c.d60,'61–89 days','More than 60 days'],
  ['90+',c.d90,'90+ days','Includes 300+'],
  ['300+',c.d300,'300+ days','Still listed'],
  ['checking',c.checking,'Checking','Waiting on a check'],
@@ -120,6 +121,8 @@ function renderCards(){const c=D.cards||{};const items=[
  ['sold',c.sold,'Sold','Either check showed a sale']
 ];
  $('#cards').innerHTML=items.map(([type,n,title,sub])=>`<button type="button" class="stat${filters().type===type?' on':''}" onclick="setType('${type}')"><span>${esc(title)}</span><b>${n||0}</b><small>${esc(sub)}</small></button>`).join('')}
+function renderExcluded(){const ex=D.excluded||{count:0,reasons:[]};const bits=(ex.reasons||[]).slice(0,4).map(r=>`${r.count} ${r.reason}`);
+ $('#excluded').textContent=ex.count?`Excluded: ${ex.count} new build${ex.count===1?'':'s'}${bits.length?' ('+bits.join('; ')+')':''}. They stay in the database and are not listed here.`:'';}
 function renderGroups(){const cur=$('#fSuburb').value;$('#groups').innerHTML=(D.groups||[]).map(g=>`<button type="button" class="${cur===g.suburb?'on':''}" data-suburb="${esc(g.suburb)}"><b>${esc(g.suburb)}</b><small>${g.active||0} on 60+ days · ${g.checking||0} checking · ${g.withdrawn||0} confirmed</small></button>`).join('');
  document.querySelectorAll('#groups button').forEach(btn=>btn.onclick=()=>{$('#fSuburb').value=$('#fSuburb').value===btn.dataset.suburb?'':btn.dataset.suburb;selected.clear();load()});
  $('#areaNotes').innerHTML=(D.groups||[]).filter(g=>g.note).map(g=>`<span><b>${esc(g.suburb)}.</b> ${esc(g.note)}</span>`).join('<br>');}
@@ -164,7 +167,7 @@ async function toggleHistory(btn){const tr=btn.closest('tr');const next=tr.nextE
  }catch(e){$('#runErr').textContent=e.message}}
 async function load(){D=await api('/api/admin/opportunities?'+query());try{P=await api('/api/admin/opportunities/reinz/pending')}catch(e){P={checks:[]}}
  fill($('#fSuburb'),D.suburbs,'All suburbs');fill($('#fDistrict'),D.districts,'All districts');fill($('#fCategory'),D.categories,'All categories');
- renderRun(D.run);renderCards();renderGroups();renderTable();renderPending();refreshVerify();const running=!!(D.run&&D.run.running);if(running&&!poll)poll=setInterval(refreshStatus,3000);if(!running&&poll){clearInterval(poll);poll=null}wasRunning=running}
+ renderRun(D.run);renderCards();renderGroups();renderExcluded();renderTable();renderPending();refreshVerify();const running=!!(D.run&&D.run.running);if(running&&!poll)poll=setInterval(refreshStatus,3000);if(!running&&poll){clearInterval(poll);poll=null}wasRunning=running}
 async function refreshVerify(){try{const s=await api('/api/admin/opportunities/verification/status');const run=s.run||{};const bits=[];
  if(s.crawl_active)bits.push('OneRoof crawl still running, so this check will wait');
  if(!s.latest_full_crawl)bits.push('No completed full crawl yet');else bits.push('Latest full crawl '+when(s.latest_full_crawl.finished_at));

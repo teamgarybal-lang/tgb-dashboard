@@ -464,10 +464,10 @@ test('area names, realistic REINZ files, and both checks before outreach', async
   assert.equal(grouped.groups.find(row => row.suburb === 'Addison').active, 1);
   assert.equal(grouped.groups.find(row => row.suburb === 'Peppertree').active, 1);
   assert.equal(grouped.rows.some(row => row.street === '14 Timata Lane'), false);
-  assert.equal(grouped.rows.some(row => row.street === '3 New Road'), false);
+  assert.equal(grouped.rows.some(row => row.street === '3 New Road'), true);
   const left = db.prepare('SELECT outcome, reinz_check FROM oneroof_listings WHERE street=?').get('3 New Road');
-  assert.equal(left.outcome, 'left');
-  assert.equal(left.reinz_check, null);
+  assert.equal(left.outcome, 'checking');
+  assert.equal(left.reinz_check, 'pending');
 
   const sykesRow = db.prepare('SELECT outcome, reinz_check FROM oneroof_listings WHERE street=?').get('1/143 Sykes Road');
   assert.equal(sykesRow.outcome, 'checking');
@@ -586,6 +586,105 @@ test('area names, realistic REINZ files, and both checks before outreach', async
   assert.equal(stillChecking.outcome, 'checking');
   assert.equal(opportunities.outreachPayload(db, now).outreach.some(row => row.url === blocked.url), false);
   assert.equal(opportunities.outreachPayload(db, now).checking.some(row => row.url === blocked.url), true);
+});
+
+test('existing houses over 60 days or withdrawn stay, and new builds are excluded', () => {
+  const db = memoryDb();
+  const now = new Date('2026-12-10T05:00:00+13:00');
+  const when = { nowIso: '2026-12-10T05:00:00+13:00', snapDate: '2026-12-10', now };
+  const slug = 'suburb_manurewa-manukau-city-679';
+  const at = (day) => Math.floor(Date.parse(day) / 1000);
+  const home = (over) => listing({ market_time: at('2026-10-10T00:00:00+13:00'), ...over });
+  const withdrawn = home({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa/1-old-road/OLD',
+    street: '1 Old Road',
+    market_time: at('2026-11-10T00:00:00+13:00'),
+  });
+  const stale = home({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa/2-settled-road/STL',
+    street: '2 Settled Road',
+  });
+  const recent = home({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa/3-recent-road/REC',
+    street: '3 Recent Road',
+    market_time: at('2026-11-10T00:00:00+13:00'),
+  });
+  const goneNew = home({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa/4-brand-road/NEW',
+    street: '4 Brand Road',
+    new_house: 1,
+    listing_text: 'Brand new house and land package',
+    office_name: 'Classic Builders',
+  });
+  const longNew = home({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa/5-plan-road/PLN',
+    street: '5 Plan Road',
+    market_time: at('2026-09-11T00:00:00+13:00'),
+    listing_text: 'Off the plan turnkey home, CCC issued',
+    build_year: 2026,
+  });
+  opportunities.saveSuburb(db, [withdrawn, stale, recent, goneNew, longNew], { ...when, searchSlug: slug });
+  opportunities.saveSuburb(db, [stale, recent, longNew], { ...when, searchSlug: slug });
+  opportunities.submitReinzResult(db, { url: withdrawn.url, result: 'not_sold', source_note: 'No sale on the portal' });
+  db.prepare("UPDATE oneroof_listings SET agent_check='not_sold', agent_note='Agency page shows the address as withdrawn' WHERE url=?").run(withdrawn.url);
+  opportunities.recordReinzResult(db, withdrawn.url, { result: 'not_sold', source_note: 'No sale on the portal' });
+  const view = opportunities.queryOpportunities(db, {}, now);
+  const streets = view.rows.map(row => row.street);
+  assert.ok(streets.includes('1 Old Road'), 'withdrawn existing house');
+  assert.equal(view.rows.find(row => row.street === '1 Old Road').outcome, 'withdrawn');
+  assert.ok(streets.includes('2 Settled Road'), '61-day existing house');
+  assert.equal(view.rows.find(row => row.street === '2 Settled Road').days, 61);
+  assert.equal(streets.includes('3 Recent Road'), false, '30-day existing house');
+  assert.equal(streets.includes('4 Brand Road'), false, 'withdrawn new build');
+  assert.equal(streets.includes('5 Plan Road'), false, '90-day new build');
+  assert.equal(opportunities.outreachPayload(db, now).outreach.some(row => row.street === '1 Old Road'), true);
+  assert.equal(opportunities.outreachPayload(db, now).outreach.some(row => row.street === '4 Brand Road'), false);
+  const stored = db.prepare('SELECT excluded_reason FROM oneroof_listings WHERE street=?').get('5 Plan Road');
+  assert.match(stored.excluded_reason, /off the plan|Build year 2026|turnkey|ccc issued/i);
+  assert.ok(view.excluded.count >= 2);
+  assert.match(view.excluded.reasons.map(row => row.reason).join(' '), /new house flag|off the plan|Build year|builder/i);
+  assert.equal(opportunities.daysOnMarket(at('2026-10-10T12:00:00+13:00'), now) > 60, true);
+  assert.equal(opportunities.staleListed(60), false);
+  assert.equal(opportunities.staleListed(61), true);
+});
+
+test('a suburb scan reads every result page', async () => {
+  const total = 1240;
+  const calls = [];
+  const runner = opportunities.createRunner({
+    db: memoryDb(),
+    suburbs: [{ slug: 'suburb_manurewa-manukau-city-679', suburb: 'Manurewa', district: 'Manukau City' }],
+    delayMs: 0,
+    sleep: async () => {},
+    log: () => {},
+    fetchImpl: async (url) => {
+      calls.push(String(url));
+      const match = String(url).match(/_page_(\d+)/);
+      const page = match ? Number(match[1]) : 0;
+      const rows = [];
+      if (page) {
+        const start = (page - 1) * 40;
+        for (let i = 0; i < 40 && start + i < total; i++) {
+          const n = start + i + 1;
+          rows.push([String(n), {
+            street: `${n} Long Road`,
+            suburb: 'Manurewa',
+            shareLink: `https://www.oneroof.co.nz/property/auckland/manurewa/${n}-long-road/U${n}`,
+            priceBold: 'Asking price $700,000',
+            priceSearch: '700000',
+            marketTime: Math.floor(Date.parse('2026-01-01T00:00:00+13:00') / 1000),
+            category: 'House',
+          }]);
+        }
+        rows.push(['tot', { totals: total, pageIndex: page }]);
+      }
+      return { status: 200, text: async () => flightHtml(rows), headers: { get: () => null } };
+    },
+  });
+  const result = await runner.start('manual').done;
+  assert.equal(result.status, 'ok', result.message);
+  assert.equal(calls.filter(url => url.includes('_page_')).length, 31);
+  assert.equal(result.listings_seen, total);
 });
 
 function launch(data, port) {
