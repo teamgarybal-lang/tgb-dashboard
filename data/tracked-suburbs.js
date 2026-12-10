@@ -1,0 +1,232 @@
+'use strict';
+
+// The only suburb list for the opportunities scan and the page.
+// To add a suburb, append one object. To drop one, delete it.
+// Drury is intentionally not scanned. Uncomment the Drury object to add it.
+//
+// `slug` is the OneRoof houses-for-sale search slug. Entries without a slug
+// are areas inside a scanned suburb (OneRoof does not have a suburb page).
+// `oneroof` is the suburb name OneRoof prints on listing cards.
+// `aliases` are other spellings used by REINZ exports and by Gary.
+
+const TRACKED_SUBURBS = [
+  {
+    name: 'Peppertree',
+    key: 'peppertree',
+    area: true,
+    aliases: ['peppertree'],
+    matchText: ['peppertree'],
+    note: 'OneRoof has no Peppertree suburb page (a guessed slug returns all of New Zealand). The only OneRoof place of that name found in search is Peppertree Glade in Millwater, Rodney, which is outside this list and is not scanned. A listing is grouped as Peppertree only when its street contains Peppertree and it was found in one of the scanned suburbs. Add street names in `streets` if a development uses other street names.',
+  },
+  {
+    name: 'Mangere',
+    key: 'mangere',
+    slug: 'suburb_mangere-manukau-city-1004',
+    oneroof: 'Māngere',
+    district: 'Manukau City',
+    aliases: ['mangere', 'māngere'],
+  },
+  {
+    name: 'Mangere Bridge',
+    key: 'mangere bridge',
+    slug: 'suburb_mangere-bridge-manukau-city-273',
+    oneroof: 'Māngere Bridge',
+    district: 'Manukau City',
+    aliases: ['mangere bridge', 'māngere bridge'],
+  },
+  {
+    name: 'Mangere East',
+    key: 'mangere east',
+    slug: 'suburb_mangere-east-manukau-city-2242',
+    oneroof: 'Māngere East',
+    district: 'Manukau City',
+    aliases: ['mangere east', 'māngere east'],
+  },
+  {
+    name: 'Otahuhu',
+    key: 'otahuhu',
+    slug: 'suburb_otahuhu-auckland-city-3836',
+    oneroof: 'Ōtāhuhu',
+    district: 'Auckland City',
+    aliases: ['otahuhu', 'ōtāhuhu', 'otāhuhu'],
+  },
+  {
+    name: 'Otara',
+    key: 'otara',
+    slug: 'suburb_otara-manukau-city-2136',
+    oneroof: 'Ōtara',
+    district: 'Manukau City',
+    aliases: ['otara', 'ōtara'],
+  },
+  {
+    name: 'Manurewa',
+    key: 'manurewa',
+    slug: 'suburb_manurewa-manukau-city-679',
+    oneroof: 'Manurewa',
+    district: 'Manukau City',
+    aliases: ['manurewa'],
+  },
+  {
+    name: 'Manurewa East',
+    key: 'manurewa east',
+    slug: 'suburb_manurewa-east-manukau-city-2394',
+    oneroof: 'Manurewa East',
+    district: 'Manukau City',
+    aliases: ['manurewa east'],
+  },
+  {
+    name: 'Randwick Park',
+    key: 'randwick park',
+    slug: 'suburb_randwick-park-manukau-city-763',
+    oneroof: 'Randwick Park',
+    district: 'Manukau City',
+    aliases: ['randwick park'],
+  },
+  {
+    name: 'The Gardens',
+    key: 'the gardens',
+    slug: 'suburb_the-gardens-manukau-city-3226',
+    oneroof: 'The Gardens',
+    district: 'Manukau City',
+    aliases: ['the gardens', 'gardens'],
+  },
+  {
+    name: 'Hill Park',
+    key: 'hill park',
+    slug: 'suburb_hillpark-manukau-city-4287',
+    oneroof: 'Hillpark',
+    district: 'Manukau City',
+    aliases: ['hill park', 'hillpark'],
+  },
+  {
+    name: 'Weymouth',
+    key: 'weymouth',
+    slug: 'suburb_weymouth-manukau-city-2780',
+    oneroof: 'Weymouth',
+    district: 'Manukau City',
+    aliases: ['weymouth'],
+  },
+  {
+    name: 'Clinton Park',
+    key: 'clinton park',
+    area: true,
+    aliases: ['clinton park'],
+    matchText: ['clinton park'],
+    note: 'OneRoof has no Clinton Park suburb page. It is not Clendon Park (that suburb is not in this list). A listing is grouped as Clinton Park only when the street or suburb text contains Clinton Park. Add street names in `streets` when the streets are known.',
+  },
+  {
+    name: 'Wattle Downs',
+    key: 'wattle downs',
+    slug: 'suburb_wattle-downs-manukau-city-2323',
+    oneroof: 'Wattle Downs',
+    district: 'Manukau City',
+    aliases: ['wattle downs'],
+  },
+  {
+    name: 'Takanini',
+    key: 'takanini',
+    slug: 'suburb_takanini-papakura-2919',
+    oneroof: 'Takanini',
+    district: 'Papakura',
+    aliases: ['takanini', 'takaanini'],
+  },
+  {
+    name: 'Addison',
+    key: 'addison',
+    area: true,
+    parent: 'takanini',
+    aliases: ['addison'],
+    matchText: ['addison'],
+    // OneRoof files Addison under Takanini. These streets are the pocket public
+    // listings describe as Addison (The Track is named as Addison on OneRoof and
+    // on street maps). Edit this list to widen or narrow the group.
+    streets: [
+      'The Track',
+      'Figaro Crescent',
+      'Silver Beech Street',
+      'Black Beech Crescent',
+      'Hard Beech Street',
+      'Waituarua Drive',
+      'Hakawai Avenue',
+      'Katana Lane',
+      'Pohorama Lane',
+    ],
+    note: 'OneRoof has no Addison suburb. Addison is an area inside Takanini, so those homes are read from the Takanini search and grouped here when the street is in `streets` or the address contains Addison. Other Takanini streets stay under Takanini.',
+  },
+  {
+    name: 'Conifer Grove',
+    key: 'conifer grove',
+    slug: 'suburb_conifer-grove-papakura-3033',
+    oneroof: 'Conifer Grove',
+    district: 'Papakura',
+    aliases: ['conifer grove'],
+  },
+  {
+    name: 'Pakuranga',
+    key: 'pakuranga',
+    slug: 'suburb_pakuranga-manukau-city-168',
+    oneroof: 'Pakuranga',
+    district: 'Manukau City',
+    aliases: ['pakuranga'],
+    note: 'Pakuranga Heights is a separate OneRoof suburb and is not included.',
+  },
+  {
+    name: 'Papakura',
+    key: 'papakura',
+    slug: 'suburb_papakura-papakura-2014',
+    oneroof: 'Papakura',
+    district: 'Papakura',
+    aliases: ['papakura'],
+  },
+  {
+    name: 'Rosehill',
+    key: 'rosehill',
+    slug: 'suburb_rosehill-papakura-913',
+    oneroof: 'Rosehill',
+    district: 'Papakura',
+    aliases: ['rosehill', 'rose hill'],
+  },
+  {
+    name: 'Papatoetoe',
+    key: 'papatoetoe',
+    slug: 'suburb_papatoetoe-manukau-city-2795',
+    oneroof: 'Papatoetoe',
+    district: 'Manukau City',
+    aliases: ['papatoetoe'],
+  },
+  {
+    name: 'Red Hill',
+    key: 'red hill',
+    slug: 'suburb_red-hill-papakura-256',
+    oneroof: 'Red Hill',
+    district: 'Papakura',
+    aliases: ['red hill', 'redhill'],
+  },
+  {
+    name: 'Karaka',
+    key: 'karaka',
+    slug: 'suburb_karaka-franklin-3227',
+    oneroof: 'Karaka',
+    district: 'Franklin',
+    aliases: ['karaka'],
+  },
+  {
+    name: 'Hingaia',
+    key: 'hingaia',
+    slug: 'suburb_hingaia-papakura-4325',
+    oneroof: 'Hingaia',
+    district: 'Papakura',
+    aliases: ['hingaia'],
+  },
+  // Drury is not in Gary's list. Uncomment to scan it.
+  // {
+  //   name: 'Drury',
+  //   key: 'drury',
+  //   slug: 'suburb_drury-papakura-1665',
+  //   oneroof: 'Drury',
+  //   district: 'Papakura',
+  //   aliases: ['drury'],
+  // },
+];
+
+module.exports = { TRACKED_SUBURBS };

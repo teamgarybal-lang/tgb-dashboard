@@ -159,9 +159,12 @@ test('snapshots record price cuts, withdrawals and REINZ sales', () => {
   assert.equal(cut.price_cut_from, 900000);
   assert.equal(cut.price_cut_to, 850000);
   assert.equal(cut.outcome, 'listed');
-  const gone = db.prepare('SELECT outcome, disappeared_at FROM oneroof_listings WHERE street=?').get('1/143 Sykes Road');
-  assert.equal(gone.outcome, 'withdrawn');
+  const gone = db.prepare('SELECT outcome, disappeared_at, reinz_check, agent_check FROM oneroof_listings WHERE street=?').get('1/143 Sykes Road');
+  assert.equal(gone.outcome, 'checking');
+  assert.equal(gone.reinz_check, 'pending');
+  assert.equal(gone.agent_check, 'pending');
   assert.ok(gone.disappeared_at);
+  assert.equal(opportunities.queryOpportunities(db, { type: 'withdrawn' }, now).rows.length, 0);
 
   const csv = [
     'Property Address,Suburb,Sold Price,Sale Date,List Price,Settlement Date,Agreement Date,Days To Sell,Sale Category,Sale Method,Valuation,Organisation,Bedrooms,Floor Area,Land Area,New Dwelling,Sale Tenure,Notes',
@@ -210,7 +213,10 @@ test('snapshots record price cuts, withdrawals and REINZ sales', () => {
 test('a blocked page does not mark the suburb withdrawn, and a run cannot overlap itself', async () => {
   const db = memoryDb();
   const suburb = opportunities.loadSuburbs().find(s => s.slug === 'suburb_hingaia-papakura-4325');
-  assert.equal(opportunities.loadSuburbs().length, 52);
+  assert.equal(opportunities.loadSuburbs().length, 21);
+  assert.equal(opportunities.trackedSuburbs().length, 24);
+  assert.equal(opportunities.loadSuburbs().some(row => row.slug.includes('drury')), false);
+  assert.equal(opportunities.trackedSuburbs().filter(row => row.area).map(row => row.name).join(','), 'Peppertree,Clinton Park,Addison');
   opportunities.saveSuburb(db, [listing({
     url: 'https://www.oneroof.co.nz/property/auckland/hingaia/54-gazala-road/1R43j',
     street: '54 Gazala Road',
@@ -396,6 +402,192 @@ test('price history records drops and rises, and detail fetches are incremental'
   assert.equal(stored.status, 'ok');
 });
 
+test('area names, realistic REINZ files, and both checks before outreach', async () => {
+  assert.equal(opportunities.labelForListing('11 The Track', 'Takanini'), 'Addison');
+  assert.equal(opportunities.labelForListing('12 Peppertree Way', 'Manurewa'), 'Peppertree');
+  assert.equal(opportunities.labelForListing('4 Clinton Park Drive', 'Otara'), 'Clinton Park');
+  assert.equal(opportunities.labelForListing('9 Clendon Park Drive', 'Clendon Park'), null);
+  assert.equal(opportunities.addressKey('1/143 Sykes Road, Manurewa, Auckland', 'Manurewa'), opportunities.addressKey('Unit 1, 143 Sykes Road', 'Manurewa'));
+  assert.equal(opportunities.addressKey('48A Jellicoe Road', 'Manurewa'), opportunities.addressKey('48 A Jellicoe Road', 'Manurewa'));
+  assert.equal(opportunities.suburbsCompatible('Hillpark', 'Hill Park'), true);
+  assert.equal(opportunities.suburbsCompatible('Redhill', 'Red Hill'), true);
+  assert.equal(opportunities.suburbsCompatible('Takanini', 'Addison'), true);
+  assert.equal(opportunities.suburbsCompatible('Manurewa', 'Mangere'), false);
+
+  const db = memoryDb();
+  const now = new Date('2026-11-05T05:00:00+13:00');
+  const when = { nowIso: '2026-11-05T05:00:00+13:00', snapDate: '2026-11-05', now };
+  const sykes = listing({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa/1-143-sykes-road/BBB',
+    street: '1/143 Sykes Road',
+    asking_price: 700000,
+    price_bold: 'Asking price $700,000',
+    office_name: 'Harcourts TGB',
+    market_time: Math.floor(Date.parse('2026-01-01T00:00:00+13:00') / 1000),
+  });
+  const hill = listing({
+    url: 'https://www.oneroof.co.nz/property/auckland/hillpark/8-grande-vue-road/HHH',
+    street: '8 Grande Vue Road',
+    suburb: 'Hillpark',
+    asking_price: 1100000,
+    price_bold: 'Asking price $1,100,000',
+    office_name: 'Barfoot & Thompson',
+    market_time: Math.floor(Date.parse('2026-08-01T00:00:00+12:00') / 1000),
+  });
+  const track = listing({
+    url: 'https://www.oneroof.co.nz/property/auckland/takanini/11-the-track/TTT',
+    street: '11 The Track',
+    suburb: 'Takanini',
+    market_time: Math.floor(Date.parse('2026-06-01T00:00:00+12:00') / 1000),
+  });
+  const pepper = listing({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa/12-peppertree-way/PPP',
+    street: '12 Peppertree Way',
+    suburb: 'Manurewa',
+    market_time: Math.floor(Date.parse('2026-06-01T00:00:00+12:00') / 1000),
+  });
+  const fresh = listing({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa/3-new-road/NEW',
+    street: '3 New Road',
+    market_time: Math.floor(Date.parse('2026-10-20T00:00:00+13:00') / 1000),
+  });
+  const outside = listing({
+    url: 'https://www.oneroof.co.nz/property/auckland/favona/14-timata-lane/ZZZ',
+    street: '14 Timata Lane',
+    suburb: 'Favona',
+  });
+  opportunities.saveSuburb(db, [sykes, hill, track, pepper, fresh, outside], { ...when, searchSlug: 'suburb_manurewa-manukau-city-679' });
+  opportunities.saveSuburb(db, [track, pepper], { ...when, searchSlug: 'suburb_manurewa-manukau-city-679' });
+
+  const grouped = opportunities.queryOpportunities(db, {}, now);
+  assert.equal(grouped.groups.length, 24);
+  assert.equal(grouped.groups.find(row => row.suburb === 'Addison').active, 1);
+  assert.equal(grouped.groups.find(row => row.suburb === 'Peppertree').active, 1);
+  assert.equal(grouped.rows.some(row => row.street === '14 Timata Lane'), false);
+  assert.equal(grouped.rows.some(row => row.street === '3 New Road'), false);
+  const left = db.prepare('SELECT outcome, reinz_check FROM oneroof_listings WHERE street=?').get('3 New Road');
+  assert.equal(left.outcome, 'left');
+  assert.equal(left.reinz_check, null);
+
+  const sykesRow = db.prepare('SELECT outcome, reinz_check FROM oneroof_listings WHERE street=?').get('1/143 Sykes Road');
+  assert.equal(sykesRow.outcome, 'checking');
+  assert.equal(opportunities.reinzPending(db, now).checks.some(row => row.address === '1/143 Sykes Road'), true);
+  assert.equal(opportunities.outreachPayload(db, now).outreach.length, 0);
+
+  const csv = [
+    'REINZ Statistics Portal',
+    'Residential sales',
+    '',
+    'Street Number,Street Name,Suburb,Sale Price ($),Sale Date,Organisation',
+    '1/143,Sykes Road,Manurewa,"$820,000",01-Oct-2026,Barfoot',
+    '8,Grande Vue Road,Hill Park,1095000,2026-10-02,Harcourts',
+  ].join('\n');
+  const imported = opportunities.importReinzCsv(db, csv);
+  assert.equal(imported.inserted, 2);
+  assert.equal(imported.sold, 2);
+  const soldHill = db.prepare('SELECT outcome, sale_price, tracked_as FROM oneroof_listings WHERE street=?').get('8 Grande Vue Road');
+  assert.equal(soldHill.tracked_as, 'Hill Park');
+  assert.equal(soldHill.outcome, 'sold');
+  assert.equal(soldHill.sale_price, 1095000);
+  const soldSykes = opportunities.queryOpportunities(db, { type: 'sold' }, now).rows.find(row => row.street === '1/143 Sykes Road');
+  assert.equal(soldSykes.sale_date, '2026-10-01');
+  assert.match(soldSykes.reason, /REINZ/);
+  assert.equal(opportunities.reinzPending(db, now).checks.some(row => row.address === '1/143 Sykes Road'), false);
+
+  const east = listing({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa-east/2-coxhead-road/EEE',
+    street: '2 Coxhead Road',
+    suburb: 'Manurewa East',
+    office_name: 'Ray White Manukau',
+    market_time: Math.floor(Date.parse('2026-01-01T00:00:00+13:00') / 1000),
+  });
+  opportunities.saveSuburb(db, [east], {
+    searchSlug: 'suburb_manurewa-east-manukau-city-2394',
+    nowIso: '2026-11-01T05:00:00+13:00', snapDate: '2026-11-01', now: new Date('2026-11-01T05:00:00+13:00'),
+  });
+  opportunities.saveSuburb(db, [], {
+    searchSlug: 'suburb_manurewa-east-manukau-city-2394',
+    nowIso: '2026-11-05T05:00:00+13:00', snapDate: '2026-11-05', now,
+  });
+  const calls = [];
+  const reviewed = await opportunities.reviewLeaves(db, {
+    nowIso: when.nowIso,
+    fetchImpl: async (url) => {
+      calls.push(String(url));
+      const html = String(url).includes('raywhite')
+        ? '<html><article>2 Coxhead Road listing withdrawn</article></html>'
+        : flightHtml([['9', { totals: 0 }]]);
+      return { status: 200, text: async () => html, headers: { get: () => null } };
+    },
+    lookup: async () => ['1.1.1.1'],
+    sleep: async () => {},
+    polite: async () => {},
+    log: () => {},
+  });
+  assert.equal(reviewed.sold, 0);
+  assert.equal(db.prepare('SELECT agent_check FROM oneroof_listings WHERE street=?').get('2 Coxhead Road').agent_check, 'not_sold');
+  assert.equal(opportunities.outreachPayload(db, now).outreach.some(row => row.street === '2 Coxhead Road'), false);
+  const posted = opportunities.submitReinzResult(db, {
+    address: '2 Coxhead Road',
+    suburb: 'Manurewa',
+    result: 'not_sold',
+    source_note: 'No sale on the REINZ portal for this address',
+  });
+  assert.equal(posted.ok, true, posted.error);
+  assert.equal(posted.outcome, 'withdrawn');
+  assert.equal(posted.on_outreach, true);
+  const outreach = opportunities.outreachPayload(db, now);
+  const home = outreach.outreach.find(row => row.street === '2 Coxhead Road');
+  assert.ok(home);
+  assert.equal(home.owner_status, 'owner name needed');
+  assert.equal(home.owner_name, '');
+  assert.match(home.contact_note, /Gary Bal, Harcourts TGB Group/);
+  assert.doesNotMatch(home.contact_note, /off-market/i);
+  assert.doesNotMatch(home.contact_note, /Jane|Smith/);
+  const owners = opportunities.importOwners(db, 'Address,Suburb,Owner\n"2 Coxhead Road",Manurewa East,Aroha Bennett\n9 Missing Road,Manurewa,Pat Lee\n');
+  assert.equal(owners.matched, 1);
+  assert.equal(owners.unmatched, 1);
+  const named = opportunities.outreachPayload(db, now).outreach.find(row => row.street === '2 Coxhead Road');
+  assert.equal(named.owner_name, 'Aroha Bennett');
+  assert.match(named.contact_note, /Hi Aroha Bennett,/);
+  assert.match(opportunities.outreachCsv([named]), /owner name needed|Aroha Bennett/);
+  assert.doesNotMatch(opportunities.outreachCsv(opportunities.outreachPayload(db, now).outreach), /Pat Lee/);
+
+  const blocked = listing({
+    url: 'https://www.oneroof.co.nz/property/auckland/otara/6-preston-road/BLK',
+    street: '6 Preston Road',
+    suburb: 'Otara',
+    office_name: 'Some Local Office',
+    market_time: Math.floor(Date.parse('2026-01-01T00:00:00+13:00') / 1000),
+  });
+  opportunities.saveSuburb(db, [blocked], {
+    searchSlug: 'suburb_otara-manukau-city-2136',
+    nowIso: '2026-11-01T05:00:00+13:00', snapDate: '2026-11-01', now: new Date('2026-11-01T05:00:00+13:00'),
+  });
+  opportunities.saveSuburb(db, [], {
+    searchSlug: 'suburb_otara-manukau-city-2136',
+    nowIso: '2026-11-05T05:00:00+13:00', snapDate: '2026-11-05', now,
+  });
+  await opportunities.reviewLeaves(db, {
+    nowIso: when.nowIso,
+    fetchImpl: async () => { throw new Error('blocked'); },
+    lookup: async () => ['1.1.1.1'],
+    sleep: async () => {},
+    polite: async () => {},
+    log: () => {},
+  });
+  opportunities.submitReinzResult(db, {
+    url: blocked.url,
+    result: 'not_sold',
+    source_note: 'Checked the portal. No sale.',
+  });
+  const stillChecking = db.prepare('SELECT outcome, agent_check FROM oneroof_listings WHERE url=?').get(blocked.url);
+  assert.equal(stillChecking.agent_check, 'inconclusive');
+  assert.equal(stillChecking.outcome, 'checking');
+  assert.equal(opportunities.outreachPayload(db, now).outreach.some(row => row.url === blocked.url), false);
+  assert.equal(opportunities.outreachPayload(db, now).checking.some(row => row.url === blocked.url), true);
+});
+
 function launch(data, port) {
   let logs = '';
   const server = spawn(process.execPath, ['server.js'], {
@@ -471,6 +663,7 @@ test('admins can open opportunities, export a row, and mark a match sold', async
     });
     const agent = { cookie: agentLogin.cookies.find(c => c.startsWith('sid=')).split(';')[0], 'Content-Type': 'application/json' };
     assert.equal((await hit(app.base, '/opportunities', { headers: { cookie: agent.cookie } })).status, 403);
+    assert.equal((await hit(app.base, '/opportunities/outreach', { headers: { cookie: agent.cookie } })).status, 403);
     assert.equal((await hit(app.base, '/api/admin/opportunities', { headers: { cookie: agent.cookie } })).status, 403);
 
     const db = new Database(path.join(data, 'data.db'));
@@ -497,10 +690,17 @@ test('admins can open opportunities, export a row, and mark a match sold', async
     });
     db.close();
 
-    const list = await hit(app.base, '/api/admin/opportunities?type=withdrawn', { headers: { cookie: admin.cookie } });
+    const list = await hit(app.base, '/api/admin/opportunities/reinz/pending', { headers: { cookie: admin.cookie } });
     assert.equal(list.status, 200);
-    assert.equal(list.json.rows.length, 1);
-    assert.equal(list.json.rows[0].street, '1/143 Sykes Road');
+    assert.equal(list.json.count, 1);
+    assert.equal(list.json.checks[0].address, '1/143 Sykes Road');
+    assert.equal(list.json.checks[0].suburb, 'Manurewa');
+    const notYet = await hit(app.base, '/api/admin/opportunities?type=withdrawn', { headers: { cookie: admin.cookie } });
+    assert.equal(notYet.json.rows.length, 0);
+    const outreachPage = await hit(app.base, '/opportunities/outreach', { headers: { cookie: admin.cookie } });
+    assert.equal(outreachPage.status, 200);
+    assert.match(outreachPage.text, /owner name needed/);
+    assert.match(outreachPage.text, /Gary Bal/);
     const upload = await hit(app.base, '/api/admin/opportunities/sales', {
       method: 'POST', headers: admin,
       body: JSON.stringify({

@@ -15,6 +15,7 @@ const PAGE_VISITS = new Set([
   '/board/add',
   '/board/manage',
   '/opportunities',
+  '/opportunities/outreach',
   '/access',
 ]);
 

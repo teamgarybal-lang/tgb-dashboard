@@ -512,8 +512,8 @@ function createChecker(opts) {
     const started = new Date().toISOString();
     if (!baseline) {
       const info = db.prepare(`INSERT INTO oneroof_verification_runs (started_at, finished_at, status, trigger, message)
-        VALUES (?, ?, 'skipped', ?, ?)`).run(started, started, trigger, 'No completed full South Auckland crawl yet.');
-      return { status: 'skipped', id: Number(info.lastInsertRowid), message: 'No completed full South Auckland crawl yet.' };
+        VALUES (?, ?, 'skipped', ?, ?)`).run(started, started, trigger, 'No completed full crawl of the tracked suburbs yet.');
+      return { status: 'skipped', id: Number(info.lastInsertRowid), message: 'No completed full crawl of the tracked suburbs yet.' };
     }
     if (crawlActive(db, opts.baselineRunning)) {
       const info = db.prepare(`INSERT INTO oneroof_verification_runs (started_at, finished_at, status, trigger, baseline_run_id, message)
