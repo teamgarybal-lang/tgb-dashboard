@@ -15,7 +15,8 @@
    <h2 style="margin:0">Withdrawn confirmed</h2>
    <a class="btn sec" href="/api/admin/opportunities/outreach.csv">Export CSV</a>
   </div>
-  <p class="muted">Homes that left OneRoof where both checks are finished and neither showed a sale. The contact note is ready to copy. It is signed Gary Bal, Harcourts TGB Group. Where the owner name is blank the row says owner name needed. Names are never guessed.</p>
+  <p class="muted">Existing houses that left OneRoof where both checks are finished and neither showed a sale. New builds are not on this list. The contact note is ready to copy. It is signed Gary Bal, Harcourts TGB Group. Where the owner name is blank the row says owner name needed. Names are never guessed.</p>
+  <p class="muted" id="excluded"></p>
   <div id="out"></div>
   <p class="muted" id="outEmpty">No withdrawn confirmed homes yet. The morning scan adds them after both checks agree there was no sale.</p>
  </div>
@@ -57,7 +58,7 @@ function render(){
  const head='<tr><th>Address</th><th>Suburb</th><th>Agent</th><th>Agency</th><th>Detected</th><th>Agent check</th><th>REINZ</th><th></th></tr>';
  $('#waiting').innerHTML=waiting.length?head+waiting.map(r=>`<tr><td class="addr">${esc(r.street)}</td><td>${esc(r.suburb)}</td><td>${esc(r.agent_names)}</td><td>${esc(r.office_name)}</td><td>${esc(when(r.disappeared_at))}</td><td>${esc(r.agent_check||'pending')}${r.agent_note?`<div class="sub">${esc(r.agent_note)}</div>`:''}</td><td>${esc(r.reinz_check||'pending')}</td><td><button type="button" class="sec" onclick="markReinz('${esc(r.url)}','sold')">Sold</button> <button type="button" class="sec" onclick="markReinz('${esc(r.url)}','not_sold')">Not sold</button></td></tr>`).join(''):'';
 }
-async function load(){D=await api('/api/admin/opportunities/outreach');render()}
+async function load(){D=await api('/api/admin/opportunities/outreach');render();const ex=D.excluded||{count:0,reasons:[]};const bits=(ex.reasons||[]).slice(0,4).map(r=>`${r.count} ${r.reason}`);$('#excluded').textContent=ex.count?`Excluded: ${ex.count} new build${ex.count===1?'':'s'}${bits.length?' ('+bits.join('; ')+')':''}.`:'';}
 async function nameOwner(url){const current=(D.outreach||[]).find(r=>r.url===url);const owner_name=prompt('Owner name. Leave blank if you do not have it.', current&&current.owner_name||'');if(owner_name===null)return;
  try{$('#ownErr').textContent='';await api('/api/admin/opportunities/owner',{body:{url,owner_name}});await load()}catch(e){$('#ownErr').textContent=e.message}}
 async function markReinz(url, result){const source_note=prompt(result==='sold'?'Where did you see the REINZ sale? This note is required.':'Note for the REINZ check. This note is required.');if(!source_note)return;
