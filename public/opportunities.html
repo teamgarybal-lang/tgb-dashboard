@@ -8,28 +8,34 @@
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
 <link rel="stylesheet" href="/static/app.css"></head>
 <body>
-<header class="top"><img src="/static/logo.png" alt="Harcourts TGB Group"><div class="who"><b>Opportunities</b><br><a href="/admin">Team numbers</a> · <a href="#" onclick="logout();return false">Sign out</a></div></header>
+<header class="top"><img src="/static/logo.png" alt="Harcourts TGB Group"><div class="who"><b>Opportunities</b><br><a href="/admin">Team numbers</a> · <a href="/opportunities/outreach">Outreach</a> · <a href="#" onclick="logout();return false">Sign out</a></div></header>
 <div class="wrap wide wider opp">
  <div class="card">
   <div class="row" style="justify-content:space-between">
-   <h2 style="margin:0">South Auckland opportunities</h2>
+   <h2 style="margin:0">60+ days on OneRoof</h2>
    <button id="runBtn" onclick="runNow()">Run now</button>
   </div>
-  <p class="muted">Properties that have been on OneRoof a long time, plus price changes and listings that have left the market. Suburb pages take about 8 to 15 minutes. The first pass then opens each listing page for the agent's search price, about 2 seconds apart, so a first run of a few thousand homes can take 2 to 3 hours. Later days only fetch new listings, changed prices, and long-listed or unpriced homes older than 7 days. The rest of the dashboard keeps working while it runs.</p>
+  <p class="muted">Active listings in the tracked suburbs that have been on OneRoof for 60 days or more, in bands of 60–89, 90+ and 300+ days. The daily read is about 5:00am New Zealand time. Run now uses the same list. Homes outside that list are not scanned or shown. A home that leaves OneRoof is Checking until the agent-site check and the REINZ check are both done. It is withdrawn confirmed only when neither check shows a sale.</p>
   <div id="runBox" class="hint">No collection yet.</div>
   <div class="err" id="runErr"></div>
  </div>
  <div class="opp-cards" id="cards"></div>
  <div class="card">
+  <h2>Suburbs</h2>
+  <div class="suburb-grid" id="groups"></div>
+  <p class="muted" id="areaNotes" style="margin-top:12px"></p>
+ </div>
+ <div class="card">
   <div class="filters">
    <div><label for="fSuburb">Suburb</label><select id="fSuburb"><option value="">All suburbs</option></select></div>
    <div><label for="fDistrict">District</label><select id="fDistrict"><option value="">All districts</option></select></div>
    <div><label for="fType">Opportunity</label><select id="fType">
-    <option value="">All listings</option>
+    <option value="">All tracked listings</option>
     <option value="60-89">60–89 days</option>
     <option value="90+">90+ days</option>
     <option value="300+">300+ days</option>
-    <option value="withdrawn">Left OneRoof (not confirmed)</option>
+    <option value="checking">Checking</option>
+    <option value="withdrawn">Withdrawn confirmed</option>
     <option value="under">Under OneRoof estimate</option>
     <option value="drop">Price dropped</option>
     <option value="rise">Price increased</option>
@@ -60,17 +66,26 @@
   <div class="scroll"><table id="tbl"></table></div>
   <p class="muted" id="empty" style="display:none">No listings match. Run a collection, or widen the filters.</p>
  </div>
+ <div class="card" id="pendingCard">
+  <div class="row" style="justify-content:space-between">
+   <h2 style="margin:0">REINZ checks pending</h2>
+   <a class="btn sec" href="/opportunities/outreach">Outreach list</a>
+  </div>
+  <p class="muted">These homes have left OneRoof. The assistant, or you, records the REINZ result here. A sale from either check marks the home sold. Withdrawn confirmed waits until both checks are finished and neither shows a sale. This app does not log in to REINZ.</p>
+  <div class="scroll"><table id="pending"></table></div>
+  <p class="muted" id="pendingEmpty">No REINZ checks are waiting.</p>
+ </div>
  <div class="card" id="verifyCard">
   <div class="row" style="justify-content:space-between">
    <h2 style="margin:0">Agency check</h2>
    <div class="row"><a class="btn sec" href="/api/admin/opportunities/verification/report.csv">Check CSV</a><button class="sec" id="verifyBtn" onclick="runVerify()">Check listings that left OneRoof</button></div>
   </div>
-  <p class="muted">A home that disappears from OneRoof is not confirmed withdrawn. This check reads the public company website only. Sold or withdrawn is recorded when that page shows the same address with those words. A missing page, a 404, or the word sold in a footer is not enough. There is no Monday or Friday timer in this app. The 9am routine calls the check, and the check waits while the 5am crawl is still running.</p>
+  <p class="muted">Agency check: a missing page is not confirmed withdrawn. The automatic check reads the public company website and OneRoof sold results. Sold is recorded only when that page shows the same address with a sale. A 404, a block, or the word sold in a footer is not enough.</p>
   <div id="verifyBox" class="hint">No agency check yet.</div>
  </div>
  <div class="card">
   <h2>REINZ sales</h2>
-  <p class="muted">Upload a CSV from the REINZ Statistics Portal. A disappeared listing with the same address and suburb is marked Sold. Disappeared listings with no match stay Withdrawn / likely unsold. Listings still on OneRoof are left as listed.</p>
+  <p class="muted">Upload a CSV from the REINZ Statistics Portal. A disappeared listing with the same address and suburb is marked sold. Rows that do not match stay Checking. They are not marked withdrawn just because they were missing from the file.</p>
   <label for="csvFile">CSV file</label>
   <input id="csvFile" type="file" accept=".csv,text/csv">
   <button style="margin-top:12px" onclick="uploadSales()">Upload and match</button>
@@ -80,7 +95,7 @@
 </div>
 <script src="/static/common.js"></script>
 <script>
-let D=null, sort='days', dir='desc', selected=new Set(), poll=null, wasRunning=false;
+let D=null, P={checks:[]}, sort='days', dir='desc', selected=new Set(), poll=null, wasRunning=false;
 const COLS=[
  ['address','Address'],['suburb','Suburb'],['agent','Agent'],['agency','Agency'],
  ['days','Days'],['price','Price'],['asking','Asking'],['search','Search price'],
@@ -97,15 +112,19 @@ function renderCards(){const c=D.cards||{};const items=[
  ['60-89',c.d60,'60–89 days','Still listed'],
  ['90+',c.d90,'90+ days','Includes 300+'],
  ['300+',c.d300,'300+ days','Still listed'],
- ['withdrawn',c.withdrawn,'Withdrawn','Likely unsold'],
+ ['checking',c.checking,'Checking','Waiting on a check'],
+ ['withdrawn',c.withdrawn,'Withdrawn confirmed','Both checks, no sale'],
  ['under',c.under,'Under estimate','Asking or search price'],
  ['drop',c.drop,'Price dropped','Since an earlier snapshot'],
  ['rise',c.rise,'Price increased','Since an earlier snapshot'],
- ['sold',c.sold,'Sold','Matched to REINZ']
+ ['sold',c.sold,'Sold','Either check showed a sale']
 ];
  $('#cards').innerHTML=items.map(([type,n,title,sub])=>`<button type="button" class="stat${filters().type===type?' on':''}" onclick="setType('${type}')"><span>${esc(title)}</span><b>${n||0}</b><small>${esc(sub)}</small></button>`).join('')}
+function renderGroups(){const cur=$('#fSuburb').value;$('#groups').innerHTML=(D.groups||[]).map(g=>`<button type="button" class="${cur===g.suburb?'on':''}" data-suburb="${esc(g.suburb)}"><b>${esc(g.suburb)}</b><small>${g.active||0} on 60+ days · ${g.checking||0} checking · ${g.withdrawn||0} confirmed</small></button>`).join('');
+ document.querySelectorAll('#groups button').forEach(btn=>btn.onclick=()=>{$('#fSuburb').value=$('#fSuburb').value===btn.dataset.suburb?'':btn.dataset.suburb;selected.clear();load()});
+ $('#areaNotes').innerHTML=(D.groups||[]).filter(g=>g.note).map(g=>`<span><b>${esc(g.suburb)}.</b> ${esc(g.note)}</span>`).join('<br>');}
 function renderRun(run){const box=$('#runBox');const btn=$('#runBtn');const running=!!(run&&run.running);btn.disabled=running;btn.textContent=running?'Running…':'Run now';
- if(!run||run.status==='never'){box.className='hint';box.textContent='No collection yet. Run now reads every South Auckland suburb.';return}
+ if(!run||run.status==='never'){box.className='hint';box.textContent='No collection yet. Run now reads the tracked suburbs.';return}
  const bits=[run.status==='running'?'Running':run.status==='ok'?'Finished':run.status==='blocked'?'Stopped':run.status==='interrupted'?'Interrupted':'Failed'];
  if(run.finished_at)bits.push(when(run.finished_at));else if(run.started_at)bits.push('started '+when(run.started_at));
  if(run.suburbs_total)bits.push(`${run.suburbs_done||0}/${run.suburbs_total} suburbs`);
@@ -116,7 +135,7 @@ function renderRun(run){const box=$('#runBox');const btn=$('#runBtn');const runn
 function renderTable(){const rows=D.rows||[];$('#shown').textContent=rows.length===D.total?`${rows.length} listings`:`${rows.length} of ${D.total} listings`;
  $('#empty').style.display=rows.length?'none':'block';
  const head='<tr><th><input class="check" type="checkbox" id="all" aria-label="Select visible rows"></th>'+COLS.map(([k,label])=>{const arrow=sort===k?(dir==='asc'?' ↑':' ↓'):'';return `<th class="sort" data-sort="${k}">${label}${arrow}</th>`}).join('')+'<th>OneRoof</th></tr>';
- const body=rows.map(r=>{const on=selected.has(r.url)?' checked':'';const pill=r.outcome==='sold'?'sold':r.outcome==='withdrawn'?'withdrawn':'listed';
+ const body=rows.map(r=>{const on=selected.has(r.url)?' checked':'';const pill=r.outcome==='sold'?'sold':r.outcome==='withdrawn'?'withdrawn':r.outcome==='checking'?'checking':'listed';
   const link=String(r.url||'').startsWith('https://www.oneroof.co.nz/')?`<a href="${esc(r.url)}" target="_blank" rel="noopener">Open</a>`:'';
   const gap=r.gap_pct==null?'':`<span class="${r.gap_pct<0?'chg-down':'chg-up'}">${esc(gapText(r.gap_pct))}</span>`;
   const evidence=String(r.evidence_url||'').startsWith('https://')?`<a href="${esc(r.evidence_url)}" target="_blank" rel="noopener">Evidence</a>`:'';
@@ -133,14 +152,19 @@ function renderTable(){const rows=D.rows||[];$('#shown').textContent=rows.length
  document.querySelectorAll('th.sort').forEach(th=>th.onclick=()=>{const k=th.dataset.sort;if(sort===k)dir=dir==='asc'?'desc':'asc';else{sort=k;dir=['days','asking','estimate','gap','price','search','change'].includes(k)?'desc':'asc'}load()});
  document.querySelectorAll('button.linkish').forEach(btn=>btn.onclick=()=>toggleHistory(btn));
  $('#picked').textContent=selected.size?selected.size+' selected':''}
+function renderPending(){const rows=P.checks||[];$('#pendingEmpty').style.display=rows.length?'none':'block';
+ const head='<tr><th>Address</th><th>Suburb</th><th>Agent</th><th>Agency</th><th>Detected</th><th>Agent check</th><th>REINZ</th></tr>';
+ const body=rows.map(r=>`<tr><td class="addr">${esc(r.address)}</td><td>${esc(r.suburb)}</td><td>${esc(r.agent)}</td><td>${esc(r.agency)}</td><td>${esc(when(r.detected_at))}</td><td>${esc(r.agent_check||'pending')}${r.agent_check_note?`<div class="sub">${esc(r.agent_check_note)}</div>`:''}</td><td><div class="row"><button type="button" class="sec" onclick="markReinz('${esc(r.url)}','sold')">Sold</button><button type="button" class="sec" onclick="markReinz('${esc(r.url)}','not_sold')">Not sold</button></div></td></tr>`).join('');
+ $('#pending').innerHTML=rows.length?head+body:''}
 async function toggleHistory(btn){const tr=btn.closest('tr');const next=tr.nextElementSibling;if(next&&next.classList.contains('hist')){next.remove();return}
  try{const data=await api('/api/admin/opportunities/history?url='+encodeURIComponent(btn.dataset.url));
   const events=data.events||[];const body=events.map(e=>`<tr><td>${esc(e.changed_on)}</td><td>${e.field==='price_search'?'Search price':'Asking'}</td><td class="n">${esc(money(e.old_value))}</td><td class="n">${esc(money(e.new_value))}</td></tr>`).join('');
   const summary=data.summary&&data.summary.changes?`${data.summary.changes} change${data.summary.changes===1?'':'s'}`:'No change yet. The first price is kept until a later snapshot differs.';
   tr.insertAdjacentHTML('afterend',`<tr class="hist"><td colspan="16"><div class="hint"><b>Price history · ${esc(data.street||'')}</b> · ${esc(summary)}${body?`<div class="scroll"><table><tr><th>Date</th><th>Field</th><th class="n">From</th><th class="n">To</th></tr>${body}</table></div>`:''}</div></td></tr>`);
  }catch(e){$('#runErr').textContent=e.message}}
-async function load(){D=await api('/api/admin/opportunities?'+query());fill($('#fSuburb'),D.suburbs,'All suburbs');fill($('#fDistrict'),D.districts,'All districts');fill($('#fCategory'),D.categories,'All categories');
- renderRun(D.run);renderCards();renderTable();refreshVerify();const running=!!(D.run&&D.run.running);if(running&&!poll)poll=setInterval(refreshStatus,3000);if(!running&&poll){clearInterval(poll);poll=null}wasRunning=running}
+async function load(){D=await api('/api/admin/opportunities?'+query());try{P=await api('/api/admin/opportunities/reinz/pending')}catch(e){P={checks:[]}}
+ fill($('#fSuburb'),D.suburbs,'All suburbs');fill($('#fDistrict'),D.districts,'All districts');fill($('#fCategory'),D.categories,'All categories');
+ renderRun(D.run);renderCards();renderGroups();renderTable();renderPending();refreshVerify();const running=!!(D.run&&D.run.running);if(running&&!poll)poll=setInterval(refreshStatus,3000);if(!running&&poll){clearInterval(poll);poll=null}wasRunning=running}
 async function refreshVerify(){try{const s=await api('/api/admin/opportunities/verification/status');const run=s.run||{};const bits=[];
  if(s.crawl_active)bits.push('OneRoof crawl still running, so this check will wait');
  if(!s.latest_full_crawl)bits.push('No completed full crawl yet');else bits.push('Latest full crawl '+when(s.latest_full_crawl.finished_at));
@@ -151,6 +175,10 @@ async function runVerify(){try{await api('/api/admin/opportunities/verification/
 async function refreshStatus(){try{const run=await api('/api/admin/opportunities/status');renderRun(run);if(wasRunning&&!run.running){wasRunning=false;if(poll){clearInterval(poll);poll=null}await load()}else wasRunning=!!run.running}catch(e){$('#runErr').textContent=e.message}}
 function setType(type){const sel=$('#fType');sel.value=sel.value===type?'':type;load()}
 async function runNow(){$('#runErr').textContent='';try{await api('/api/admin/opportunities/run',{body:{}});await refreshStatus();if(!poll)poll=setInterval(refreshStatus,3000)}catch(e){$('#runErr').textContent=e.message}}
+async function markReinz(url, result){const source_note=prompt(result==='sold'?'Where did you see the REINZ sale? This note is required.':'Note for the REINZ check. This note is required.');if(!source_note)return;
+ const body={url,result,source_note};
+ if(result==='sold'){const sale_price=prompt('Sale price, if you have it. Leave blank if unknown.');if(sale_price===null)return;const sale_date=prompt('Sale date (dd/mm/yyyy), if you have it. Leave blank if unknown.');if(sale_date===null)return;body.sale_price=sale_price;body.sale_date=sale_date}
+ try{await api('/api/admin/opportunities/reinz/result',{body});await load()}catch(e){$('#runErr').textContent=e.message}}
 async function exportCsv(){const visible=(D&&D.rows||[]).map(r=>r.url);const picked=visible.filter(u=>selected.has(u));const urls=picked.length?picked:visible;$('#runErr').textContent='';
  if(!urls.length){$('#runErr').textContent='Nothing to export';return}
  const r=await fetch('/api/admin/opportunities/export.csv',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({urls})});

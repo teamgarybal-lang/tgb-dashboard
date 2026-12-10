@@ -417,7 +417,7 @@ app.disable('x-powered-by');
 const jsonSmall = express.json({ limit: '50kb' });
 const jsonLarge = express.json({ limit: '8mb' });
 app.use((req, res, next) => {
-  if (req.path === '/api/admin/opportunities/sales' || req.path === '/api/admin/opportunities/export.csv') return jsonLarge(req, res, next);
+  if (req.path === '/api/admin/opportunities/sales' || req.path === '/api/admin/opportunities/export.csv' || req.path === '/api/admin/opportunities/owners') return jsonLarge(req, res, next);
   return jsonSmall(req, res, next);
 });
 app.use(cookieParser());
@@ -1098,7 +1098,7 @@ app.post('/api/admin/opportunities/verification/run', requireAdmin, (req, res) =
   }
   if (job.noBaseline) {
     return res.status(409).json({
-      error: 'No completed full South Auckland crawl yet.',
+      error: 'No completed full crawl of the tracked suburbs yet.',
       no_baseline: true,
     });
   }
@@ -1145,6 +1145,35 @@ app.post('/api/admin/opportunities/sales', requireAdmin, (req, res) => {
   const csv = req.body && typeof req.body.csv === 'string' ? req.body.csv : '';
   if (!csv.trim()) return res.status(400).json({ error: 'Choose a REINZ CSV file first' });
   const result = opportunities.importReinzCsv(db, csv);
+  if (result.error) return res.status(400).json({ error: result.error });
+  res.json(result);
+});
+app.get('/api/admin/opportunities/reinz/pending', requireAdmin, (req, res) => {
+  res.json(opportunities.reinzPending(db));
+});
+app.post('/api/admin/opportunities/reinz/result', requireAdmin, (req, res) => {
+  const result = opportunities.submitReinzResult(db, req.body || {});
+  if (result.error) return res.status(result.status || 400).json({ error: result.error });
+  res.json(result);
+});
+app.get('/api/admin/opportunities/outreach', requireAdmin, (req, res) => {
+  res.json(opportunities.outreachPayload(db));
+});
+app.get('/api/admin/opportunities/outreach.csv', requireAdmin, (req, res) => {
+  const data = opportunities.outreachPayload(db);
+  res.set('Content-Type', 'text/csv; charset=utf-8');
+  res.set('Content-Disposition', 'attachment; filename="outreach.csv"');
+  res.send(opportunities.outreachCsv(data.outreach));
+});
+app.post('/api/admin/opportunities/owner', requireAdmin, (req, res) => {
+  const result = opportunities.setOwner(db, req.body && req.body.url, req.body && req.body.owner_name);
+  if (result.error) return res.status(result.status || 400).json({ error: result.error });
+  res.json(result);
+});
+app.post('/api/admin/opportunities/owners', requireAdmin, (req, res) => {
+  const csv = req.body && typeof req.body.csv === 'string' ? req.body.csv : '';
+  if (!csv.trim()) return res.status(400).json({ error: 'Choose an owner CSV file first' });
+  const result = opportunities.importOwners(db, csv);
   if (result.error) return res.status(400).json({ error: result.error });
   res.json(result);
 });
@@ -1204,19 +1233,24 @@ app.get('/access', (req, res) => {
   res.set('Cache-Control', 'no-store');
   return page('access.html')(req, res);
 });
-app.get('/opportunities', (req, res) => {
-  const u = auth(req);
-  if (!u) return res.redirect('/login?next=' + encodeURIComponent('/opportunities'));
-  if (u.role !== 'admin') {
-    return res.status(403).type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Opportunities · ${BRAND}</title>
+function opportunitiesDenied() {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Opportunities · ${BRAND}</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"></head>
 <body style="margin:0;min-height:100vh;background:#0B1F3A;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center">
 <div style="max-width:520px;padding:32px"><h1 style="font-weight:800">Harcourts <span style="color:#00ADEF;font-weight:300">TGB Group</span></h1>
-<p>Opportunities is only for admins.</p><p><a href="/me" style="color:#8FD9F8">Back to your numbers</a></p></div></body></html>`);
-  }
-  res.set('Cache-Control', 'no-store');
-  return page('opportunities.html')(req, res);
-});
+<p>Opportunities is only for admins.</p><p><a href="/me" style="color:#8FD9F8">Back to your numbers</a></p></div></body></html>`;
+}
+function openOpportunities(file, nextPath) {
+  return (req, res) => {
+    const u = auth(req);
+    if (!u) return res.redirect('/login?next=' + encodeURIComponent(nextPath));
+    if (u.role !== 'admin') return res.status(403).type('html').send(opportunitiesDenied());
+    res.set('Cache-Control', 'no-store');
+    return page(file)(req, res);
+  };
+}
+app.get('/opportunities/outreach', openOpportunities('outreach.html', '/opportunities/outreach'));
+app.get('/opportunities', openOpportunities('opportunities.html', '/opportunities'));
 function boardDenied() {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Listings board · ${BRAND}</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"></head>

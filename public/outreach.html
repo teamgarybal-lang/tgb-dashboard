@@ -1,0 +1,70 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Outreach · Harcourts TGB Group</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0B1F3A">
+<meta name="robots" content="noindex">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<link rel="stylesheet" href="/static/app.css"></head>
+<body>
+<header class="top"><img src="/static/logo.png" alt="Harcourts TGB Group"><div class="who"><b>Outreach</b><br><a href="/opportunities">Opportunities</a> · <a href="/admin">Team numbers</a> · <a href="#" onclick="logout();return false">Sign out</a></div></header>
+<div class="wrap wide wider opp">
+ <div class="card">
+  <div class="row" style="justify-content:space-between">
+   <h2 style="margin:0">Withdrawn confirmed</h2>
+   <a class="btn sec" href="/api/admin/opportunities/outreach.csv">Export CSV</a>
+  </div>
+  <p class="muted">Homes that left OneRoof where both checks are finished and neither showed a sale. The contact note is ready to copy. It is signed Gary Bal, Harcourts TGB Group. Where the owner name is blank the row says owner name needed. Names are never guessed.</p>
+  <div id="out"></div>
+  <p class="muted" id="outEmpty">No withdrawn confirmed homes yet. The morning scan adds them after both checks agree there was no sale.</p>
+ </div>
+ <div class="card">
+  <h2>Owner names</h2>
+  <p class="muted">Type a name on a row, or upload a CSV with Address, Suburb, and Owner. A blank name stays owner name needed.</p>
+  <label for="ownerFile">CSV file</label>
+  <input id="ownerFile" type="file" accept=".csv,text/csv">
+  <button style="margin-top:12px" onclick="uploadOwners()">Upload owner names</button>
+  <div class="err" id="ownErr"></div>
+  <div class="okmsg" id="ownOk"></div>
+ </div>
+ <div class="card">
+  <h2>Checking</h2>
+  <p class="muted">These homes are not on the outreach list. A check is still pending, or the agent-site check could not be completed. A failed check is not a withdrawal. Record the REINZ result when you have it.</p>
+  <div class="scroll"><table id="waiting"></table></div>
+  <p class="muted" id="waitEmpty">Nothing is waiting.</p>
+ </div>
+</div>
+<script src="/static/common.js"></script>
+<script>
+let D={outreach:[],checking:[]};
+const money=n=>n==null||n===''?'':Number(n).toLocaleString('en-NZ',{style:'currency',currency:'NZD',maximumFractionDigits:0});
+const when=iso=>{if(!iso)return '';const d=new Date(iso);if(Number.isNaN(d.getTime()))return esc(iso);return d.toLocaleString('en-NZ',{timeZone:'Pacific/Auckland',day:'numeric',month:'short',year:'numeric'})};
+function price(r){return r.asking?money(r.asking):(r.price_search?money(r.price_search):(r.price_display||''))}
+function render(){
+ const rows=D.outreach||[];
+ $('#outEmpty').style.display=rows.length?'none':'block';
+ $('#out').innerHTML=rows.map(r=>`<article class="card" style="margin:0 0 12px;box-shadow:none;border:1px solid #E6EEF5">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">${esc(r.street)}</h2><span class="pill withdrawn">Withdrawn confirmed</span></div>
+  <p>${esc(r.suburb)} · ${r.days==null?'':r.days+' days'} · ${esc(price(r)||'Price not shown')} · left OneRoof ${esc(when(r.withdrawn_at))}</p>
+  <p>${esc(r.agent_names||'Agent not shown')}${r.office_name?' · '+esc(r.office_name):''}${r.agent_phones?' · '+esc(r.agent_phones):''}</p>
+  <p><b>${r.owner_name?esc(r.owner_name):'owner name needed'}</b> <button type="button" class="sec" onclick="nameOwner('${esc(r.url)}')">Edit name</button></p>
+  <p class="note-copy">${esc(r.contact_note)}</p>
+  <p><a href="${esc(r.url)}" target="_blank" rel="noopener">OneRoof</a></p>
+ </article>`).join('');
+ const waiting=D.checking||[];
+ $('#waitEmpty').style.display=waiting.length?'none':'block';
+ const head='<tr><th>Address</th><th>Suburb</th><th>Agent</th><th>Agency</th><th>Detected</th><th>Agent check</th><th>REINZ</th><th></th></tr>';
+ $('#waiting').innerHTML=waiting.length?head+waiting.map(r=>`<tr><td class="addr">${esc(r.street)}</td><td>${esc(r.suburb)}</td><td>${esc(r.agent_names)}</td><td>${esc(r.office_name)}</td><td>${esc(when(r.disappeared_at))}</td><td>${esc(r.agent_check||'pending')}${r.agent_note?`<div class="sub">${esc(r.agent_note)}</div>`:''}</td><td>${esc(r.reinz_check||'pending')}</td><td><button type="button" class="sec" onclick="markReinz('${esc(r.url)}','sold')">Sold</button> <button type="button" class="sec" onclick="markReinz('${esc(r.url)}','not_sold')">Not sold</button></td></tr>`).join(''):'';
+}
+async function load(){D=await api('/api/admin/opportunities/outreach');render()}
+async function nameOwner(url){const current=(D.outreach||[]).find(r=>r.url===url);const owner_name=prompt('Owner name. Leave blank if you do not have it.', current&&current.owner_name||'');if(owner_name===null)return;
+ try{$('#ownErr').textContent='';await api('/api/admin/opportunities/owner',{body:{url,owner_name}});await load()}catch(e){$('#ownErr').textContent=e.message}}
+async function markReinz(url, result){const source_note=prompt(result==='sold'?'Where did you see the REINZ sale? This note is required.':'Note for the REINZ check. This note is required.');if(!source_note)return;
+ const body={url,result,source_note};
+ if(result==='sold'){const sale_price=prompt('Sale price, if you have it. Leave blank if unknown.');if(sale_price===null)return;const sale_date=prompt('Sale date (dd/mm/yyyy), if you have it. Leave blank if unknown.');if(sale_date===null)return;body.sale_price=sale_price;body.sale_date=sale_date}
+ try{$('#ownErr').textContent='';await api('/api/admin/opportunities/reinz/result',{body});await load()}catch(e){$('#ownErr').textContent=e.message}}
+async function uploadOwners(){$('#ownErr').textContent='';$('#ownOk').textContent='';const file=$('#ownerFile').files[0];if(!file){$('#ownErr').textContent='Choose a CSV file first';return}
+ try{const csv=await file.text();const res=await api('/api/admin/opportunities/owners',{body:{csv}});$('#ownOk').textContent=`Matched ${res.matched} name${res.matched===1?'':'s'}. ${res.unmatched} row${res.unmatched===1?'':'s'} did not match a listing.`;$('#ownerFile').value='';await load()}catch(e){$('#ownErr').textContent=e.message}}
+load();
+</script></body></html>

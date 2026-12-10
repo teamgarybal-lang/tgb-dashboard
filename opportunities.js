@@ -1,11 +1,16 @@
 'use strict';
 
-// South Auckland long-on-market list. Reads public OneRoof suburb search pages
-// (HTML with an embedded Next.js flight payload) and REINZ CSV uploads.
+// Long-on-market list for the suburbs in data/tracked-suburbs.js.
+// Reads public OneRoof suburb search pages (HTML with an embedded Next.js
+// flight payload) and REINZ CSV uploads. The app does not log in to REINZ.
 // Tables are additive. Nothing here writes the KPI or listings-board tables.
 
 const fs = require('fs');
 const path = require('path');
+const verification = require('./verification');
+const { TRACKED_SUBURBS } = require('./data/tracked-suburbs');
+
+const MIN_DAYS = 60;
 
 const BASE = 'https://www.oneroof.co.nz';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
@@ -22,18 +27,102 @@ const SUFFIX = {
   sq: 'square', gln: 'glen', qy: 'quay',
 };
 
+let aliasMap = null;
+
+function suburbRecord(value) {
+  if (!aliasMap) {
+    aliasMap = new Map();
+    for (const row of TRACKED_SUBURBS) {
+      const names = [row.name, row.oneroof, row.key, ...(row.aliases || [])];
+      for (const name of names) {
+        if (!name) continue;
+        aliasMap.set(normaliseSuburb(name), row);
+      }
+    }
+  }
+  return aliasMap.get(normaliseSuburb(value)) || null;
+}
+
+function canonSuburb(value) {
+  const row = suburbRecord(value);
+  return row ? row.key : normaliseSuburb(value);
+}
+
+function suburbsCompatible(left, right) {
+  const a = suburbRecord(left);
+  const b = suburbRecord(right);
+  const ak = a ? a.key : normaliseSuburb(left);
+  const bk = b ? b.key : normaliseSuburb(right);
+  if (!ak || !bk) return false;
+  if (ak === bk) return true;
+  if (a && b && (a.parent === b.key || b.parent === a.key)) return true;
+  if (a && b && a.parent && a.parent === b.parent) return true;
+  return false;
+}
+
+function suburbClose(left, right) {
+  if (suburbsCompatible(left, right)) return true;
+  const ak = canonSuburb(left);
+  const bk = canonSuburb(right);
+  if (!ak || !bk || ak === bk) return false;
+  return ak.startsWith(bk + ' ') || bk.startsWith(ak + ' ');
+}
+
+const CITY_ONLY = new Set(['auckland', 'manukau', 'manukau city', 'auckland city', 'papakura', 'franklin', 'new zealand', 'nz']);
+
+function isCityOnly(value) {
+  return CITY_ONLY.has(normaliseSuburb(value));
+}
+
+function phraseIn(blob, phrase) {
+  const text = String(phrase || '').trim();
+  if (!text) return false;
+  const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^| )${escaped}( |$)`).test(blob);
+}
+
+function labelForListing(street, suburb) {
+  const streetNorm = normaliseAddress(street || '');
+  const blob = normaliseAddress(`${street || ''} ${suburb || ''}`);
+  for (const area of TRACKED_SUBURBS) {
+    if (!area.area) continue;
+    if ((area.matchText || []).some(text => phraseIn(blob, normaliseSuburb(text)))) return area.name;
+    if ((area.streets || []).some(name => phraseIn(streetNorm, normaliseAddress(name)))) return area.name;
+  }
+  const official = suburbRecord(suburb);
+  if (official && !official.area) return official.name;
+  return null;
+}
+
 function loadSuburbs() {
-  const raw = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'south-auckland-suburbs.json'), 'utf8'));
-  return raw.map(row => {
-    const m = String(row.title || '').match(/^Houses for sale in (.+), (.+)$/);
-    return {
-      slug: row.slug,
-      suburb: m ? m[1] : row.slug,
-      district: m ? m[2] : '',
-      group: row.group || '',
-      expectedTotals: row.totals,
-    };
-  });
+  return TRACKED_SUBURBS.filter(row => row.slug).map(row => ({
+    slug: row.slug,
+    suburb: row.oneroof || row.name,
+    name: row.name,
+    district: row.district || '',
+    key: row.key,
+    group: 'tracked',
+  }));
+}
+
+function trackedSuburbs() {
+  return TRACKED_SUBURBS.map(row => ({
+    name: row.name,
+    key: row.key,
+    slug: row.slug || null,
+    area: !!row.area,
+    parent: row.parent || null,
+    note: row.note || '',
+  }));
+}
+
+function soldSearchUrl(slug) {
+  const match = String(slug || '').match(/^suburb_(.+)-(\d+)$/);
+  if (!match) return null;
+  let body = match[1];
+  body = body.replace(/-manukau-city$/, '').replace(/-auckland-city$/, '').replace(/-papakura$/, '').replace(/-franklin$/, '');
+  if (!body) return null;
+  return `${BASE}/search/sold/suburb_${body}-${match[2]}_page_1`;
 }
 
 function aucklandParts(date) {
@@ -139,14 +228,33 @@ function normaliseAddress(s) {
   t = t.replace(/\b(unit|flat|apartment|apt|suite)\b/g, ' ');
   t = t.replace(/(\d+)\s*[/\\-]\s*(?=\d)/g, '$1 ');
   t = t.replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return t.split(' ').map(w => SUFFIX[w] || w).join(' ');
+  t = t.split(' ').map(w => SUFFIX[w] || w).join(' ');
+  t = t.replace(/\b(\d+)([a-z])\b/g, '$1 $2');
+  return t.replace(/\s+/g, ' ').trim();
+}
+
+const PLACE_TAILS = ['new zealand', 'manukau city', 'auckland city', 'manukau', 'auckland', 'papakura', 'franklin'];
+
+function stripPlaceTails(value) {
+  let cur = String(value || '').replace(/\s+/g, ' ').trim();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const tail of PLACE_TAILS) {
+      if (cur === tail || cur.endsWith(' ' + tail)) {
+        cur = cur.slice(0, cur.length - tail.length).trim();
+        changed = true;
+      }
+    }
+  }
+  return cur;
 }
 
 function addressKey(street, suburb) {
-  let a = normaliseAddress(street);
+  let a = stripPlaceTails(normaliseAddress(street));
   const sub = normaliseSuburb(suburb);
   if (sub && (a === sub || a.endsWith(' ' + sub))) a = a.slice(0, a.length - sub.length).trim();
-  return a;
+  return stripPlaceTails(a);
 }
 
 function addressMatchesUrl(street, url) {
@@ -306,9 +414,63 @@ CREATE INDEX IF NOT EXISTS oneroof_price_history_listing ON oneroof_price_histor
   ensureColumn(db, 'oneroof_listings', 'price_text_at_fetch', 'TEXT');
   ensureColumn(db, 'oneroof_snapshots', 'price_search', 'INTEGER');
   ensureColumn(db, 'oneroof_runs', 'full_complete', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'oneroof_listings', 'agent_check', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'agent_source', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'agent_note', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'agent_checked_at', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'reinz_check', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'reinz_source', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'reinz_note', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'reinz_checked_at', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'owner_name', 'TEXT');
+  ensureColumn(db, 'oneroof_listings', 'tracked_as', 'TEXT');
   const now = aucklandIso(new Date());
   db.prepare(`UPDATE oneroof_runs SET status='interrupted', finished_at=?, message=? WHERE status='running'`)
     .run(now, 'Server restarted before the collection finished');
+  refreshTrackedLabels(db);
+}
+
+function refreshTrackedLabels(db) {
+  const rows = db.prepare('SELECT url, street, suburb, outcome, disappeared_at, market_time, sale_id, agent_check, reinz_check FROM oneroof_listings').all();
+  const setLabel = db.prepare('UPDATE oneroof_listings SET tracked_as=? WHERE url=?');
+  const requeue = db.prepare(`UPDATE oneroof_listings
+    SET outcome='checking', agent_check='pending', reinz_check='pending' WHERE url=?`);
+  const park = db.prepare(`UPDATE oneroof_listings SET outcome='left' WHERE url=?`);
+  const noteSold = db.prepare(`UPDATE oneroof_listings
+    SET reinz_check='sold', reinz_source='REINZ sales CSV', reinz_note=COALESCE(reinz_note, 'REINZ sales CSV'),
+        reinz_checked_at=COALESCE(reinz_checked_at, ?)
+    WHERE url=?`);
+  const nowIso = aucklandIso(new Date());
+  for (const row of rows) {
+    const label = labelForListing(row.street, row.suburb);
+    setLabel.run(label, row.url);
+    if (row.outcome === 'sold' && row.sale_id && !row.reinz_check) noteSold.run(nowIso, row.url);
+    if (row.outcome !== 'withdrawn' || row.agent_check || row.reinz_check) continue;
+    const days = daysOnMarket(row.market_time, new Date());
+    if (label && row.disappeared_at && days != null && days >= MIN_DAYS) requeue.run(row.url);
+    else park.run(row.url);
+  }
+}
+
+function derivedOutcome(row) {
+  if (!row || !row.disappeared_at) return 'listed';
+  if (row.agent_check === 'sold' || row.reinz_check === 'sold') return 'sold';
+  if (row.agent_check === 'not_sold' && row.reinz_check === 'not_sold') return 'withdrawn';
+  if (row.outcome === 'left' && !row.agent_check && !row.reinz_check) return 'left';
+  if (row.outcome === 'sold' && !row.agent_check && !row.reinz_check) return 'sold';
+  return 'checking';
+}
+
+function clipText(value, max) {
+  return String(value || '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function writeOutcome(db, url) {
+  const row = db.prepare('SELECT * FROM oneroof_listings WHERE url=?').get(url);
+  if (!row) return null;
+  const outcome = derivedOutcome(row);
+  db.prepare('UPDATE oneroof_listings SET outcome=? WHERE url=?').run(outcome, url);
+  return outcome;
 }
 
 function tryParse(text) {
@@ -534,7 +696,7 @@ function saveSuburb(db, listings, opts) {
     market_time, first_seen, last_seen, disappeared_at, outcome,
     address_key, suburb_key, avm, avm_low, avm_high, rv, avm_confidence,
     agent_names, agent_phones, office_name, price_cut, price_cut_from, price_cut_to,
-    sale_id, sale_price, sale_date, lat, lng
+    sale_id, sale_price, sale_date, lat, lng, tracked_as
   ) VALUES (
     @url, @listing_code, @uid, @slug, @street, @suburb, @district, @region, @search_slug,
     @category, @listing_type, @bedrooms, @bathrooms, @carspaces, @land_area, @floor_area,
@@ -542,7 +704,7 @@ function saveSuburb(db, listings, opts) {
     @market_time, @first_seen, @last_seen, NULL, 'listed',
     @address_key, @suburb_key, @avm, @avm_low, @avm_high, @rv, @avm_confidence,
     @agent_names, @agent_phones, @office_name, @price_cut, @price_cut_from, @price_cut_to,
-    NULL, NULL, NULL, @lat, @lng
+    NULL, NULL, NULL, @lat, @lng, @tracked_as
   ) ON CONFLICT(url) DO UPDATE SET
     listing_code=excluded.listing_code, uid=excluded.uid, slug=excluded.slug,
     street=excluded.street, suburb=excluded.suburb, district=excluded.district, region=excluded.region,
@@ -558,7 +720,10 @@ function saveSuburb(db, listings, opts) {
     avm=excluded.avm, avm_low=excluded.avm_low, avm_high=excluded.avm_high, rv=excluded.rv,
     avm_confidence=excluded.avm_confidence, agent_names=excluded.agent_names, agent_phones=excluded.agent_phones,
     office_name=excluded.office_name, price_cut=excluded.price_cut, price_cut_from=excluded.price_cut_from,
-    price_cut_to=excluded.price_cut_to, sale_id=NULL, sale_price=NULL, sale_date=NULL, lat=excluded.lat, lng=excluded.lng`);
+    price_cut_to=excluded.price_cut_to, sale_id=NULL, sale_price=NULL, sale_date=NULL, lat=excluded.lat, lng=excluded.lng,
+    tracked_as=excluded.tracked_as,
+    agent_check=NULL, agent_source=NULL, agent_note=NULL, agent_checked_at=NULL,
+    reinz_check=NULL, reinz_source=NULL, reinz_note=NULL, reinz_checked_at=NULL`);
   const snap = db.prepare(`INSERT INTO oneroof_snapshots (
     url, snapshot_date, suburb, price_bold, price_light, asking_price, price_search, avm, rv, market_time, days_on_market,
     agent_names, agent_phones, office_name, present
@@ -596,7 +761,8 @@ function saveSuburb(db, listings, opts) {
         first_seen: existing ? existing.first_seen : nowIso,
         last_seen: nowIso,
         address_key: addressKey(rec.street, rec.suburb),
-        suburb_key: normaliseSuburb(rec.suburb),
+        suburb_key: canonSuburb(rec.suburb),
+        tracked_as: labelForListing(rec.street, rec.suburb),
         ...cut,
       });
       snap.run(
@@ -607,11 +773,22 @@ function saveSuburb(db, listings, opts) {
     }
     let disappeared = 0;
     if (opts.complete !== false) {
-      disappeared = db.prepare(`UPDATE oneroof_listings
-        SET disappeared_at=@now, outcome=CASE WHEN outcome='sold' THEN outcome ELSE 'withdrawn' END
-        WHERE search_slug=@slug AND disappeared_at IS NULL AND url NOT IN (SELECT url FROM opp_seen)`).run({ now: nowIso, slug: searchSlug }).changes;
-      const missing = db.prepare('SELECT url, suburb FROM oneroof_listings WHERE search_slug=? AND disappeared_at=?').all(searchSlug, nowIso);
-      for (const row of missing) absent.run(row.url, snapDate, row.suburb);
+      const missing = db.prepare(`SELECT url, street, suburb, market_time, outcome, tracked_as FROM oneroof_listings
+        WHERE search_slug=? AND disappeared_at IS NULL AND url NOT IN (SELECT url FROM opp_seen)`).all(searchSlug);
+      const markSeenGone = db.prepare('UPDATE oneroof_listings SET disappeared_at=? WHERE url=?');
+      const queueCheck = db.prepare(`UPDATE oneroof_listings
+        SET disappeared_at=?, outcome='checking', agent_check='pending', reinz_check='pending'
+        WHERE url=?`);
+      const markLeft = db.prepare(`UPDATE oneroof_listings SET disappeared_at=?, outcome='left' WHERE url=?`);
+      for (const row of missing) {
+        const days = daysOnMarket(row.market_time, now);
+        const inScope = row.tracked_as || labelForListing(row.street, row.suburb);
+        if (row.outcome === 'sold') markSeenGone.run(nowIso, row.url);
+        else if (inScope && days != null && days >= MIN_DAYS) queueCheck.run(nowIso, row.url);
+        else markLeft.run(nowIso, row.url);
+        absent.run(row.url, snapDate, row.suburb);
+        disappeared++;
+      }
     }
     return { saved: seen.size, disappeared };
   });
@@ -676,7 +853,7 @@ function saveDetail(db, rec, opts) {
 async function hydrateDetails(db, ctx) {
   const now = ctx.now || new Date();
   const queue = db.prepare('SELECT * FROM oneroof_listings WHERE disappeared_at IS NULL').all()
-    .filter(row => needsDetail(row, now))
+    .filter(row => (!ctx.slugs || ctx.slugs.has(row.search_slug)) && needsDetail(row, now))
     .sort((a, b) => (daysOnMarket(b.market_time, now) || 0) - (daysOnMarket(a.market_time, now) || 0));
   let done = 0;
   for (const row of queue) {
@@ -716,11 +893,24 @@ function formatDate(iso) {
 function reasonFor(row) {
   const bits = [];
   if (row.outcome === 'sold') {
-    const price = row.sale_price ? formatMoney(row.sale_price) : 'a recorded price';
+    const price = row.sale_price ? formatMoney(row.sale_price) : '';
     const when = row.sale_date ? ` on ${formatDate(row.sale_date)}` : '';
-    bits.push(`Sold for ${price}${when} - matched from the REINZ export`);
+    const sources = [];
+    if (row.agent_check === 'sold') sources.push(row.agent_note || 'Shown as sold on the agent site or OneRoof');
+    if (row.reinz_check === 'sold') sources.push(row.reinz_note || 'REINZ');
+    bits.push(`Sold${price ? ` for ${price}` : ''}${when}.${sources.length ? ' ' + sources.join(' ') : ''}`);
   } else if (row.outcome === 'withdrawn') {
-    bits.push('Withdrawn / likely unsold - follow up while it is off the market');
+    bits.push('Withdrawn confirmed. The agent site did not show a sale, and the REINZ check did not show a sale.');
+  } else if (row.outcome === 'checking') {
+    const waiting = ['Checking. Not on the outreach list yet.'];
+    if (row.agent_check === 'pending') waiting.push('Agent site check has not finished.');
+    else if (row.agent_check === 'inconclusive') waiting.push(row.agent_note || 'Agent site check was inconclusive.');
+    else if (row.agent_check === 'not_sold') waiting.push('Agent site does not show a sale.');
+    else if (row.agent_check === 'sold') waiting.push('Agent site or OneRoof shows a sale.');
+    if (row.reinz_check === 'pending') waiting.push('REINZ check pending.');
+    else if (row.reinz_check === 'not_sold') waiting.push('REINZ check found no sale.');
+    else if (row.reinz_check === 'sold') waiting.push('REINZ shows a sale.');
+    bits.push(waiting.join(' '));
   } else {
     if (row.days >= 300) bits.push('Still listed after 300+ days - approach with a fresh plan');
     else if (row.days >= 90) bits.push('Still listed after 90+ days - approach with a fresh plan');
@@ -773,6 +963,14 @@ function storyFor(events, asking, priceSearch) {
   };
 }
 
+function statusLabel(outcome) {
+  if (outcome === 'sold') return 'Sold';
+  if (outcome === 'withdrawn') return 'Withdrawn confirmed';
+  if (outcome === 'checking') return 'Checking';
+  if (outcome === 'left') return 'Left OneRoof';
+  return 'Listed';
+}
+
 function shape(row, now, events) {
   const days = daysOnMarket(row.market_time, now);
   const asking = row.asking_price == null ? null : row.asking_price;
@@ -781,10 +979,12 @@ function shape(row, now, events) {
   const compare = asking || priceSearch || null;
   const gap = compare && avm ? Math.round((compare - avm) / avm * 1000) / 10 : null;
   const story = storyFor(events, asking, priceSearch);
+  const outcome = derivedOutcome(row);
   const shaped = {
     url: row.url,
     street: row.street || '',
-    suburb: row.suburb || '',
+    suburb: row.tracked_as || labelForListing(row.street, row.suburb) || row.suburb || '',
+    oneroof_suburb: row.suburb || '',
     district: row.district || '',
     category: row.category || '',
     agent_names: row.agent_names || '',
@@ -797,8 +997,17 @@ function shape(row, now, events) {
     avm,
     gap_pct: gap,
     ...story,
-    outcome: row.outcome || 'listed',
-    status: row.outcome === 'sold' ? 'Sold' : row.outcome === 'withdrawn' ? 'Withdrawn / likely unsold' : 'Listed',
+    outcome,
+    status: statusLabel(outcome),
+    disappeared_at: row.disappeared_at || null,
+    owner_name: row.owner_name || '',
+    owner_status: row.owner_name ? 'named' : 'owner name needed',
+    agent_check: row.agent_check || '',
+    agent_source: row.agent_source || '',
+    agent_note: row.agent_note || '',
+    reinz_check: row.reinz_check || '',
+    reinz_source: row.reinz_source || '',
+    reinz_note: row.reinz_note || '',
     price_cut: !!row.price_cut,
     price_cut_from: row.price_cut_from,
     price_cut_to: row.price_cut_to,
@@ -815,6 +1024,7 @@ function matchesType(row, type) {
   if (type === '90+') return row.outcome === 'listed' && row.days != null && row.days >= 90;
   if (type === '300+') return row.outcome === 'listed' && row.days != null && row.days >= 300;
   if (type === 'withdrawn') return row.outcome === 'withdrawn';
+  if (type === 'checking') return row.outcome === 'checking';
   const compare = row.asking || row.price_search;
   if (type === 'under') return row.outcome === 'listed' && compare && row.avm && compare < row.avm;
   if (type === 'cut' || type === 'drop') return row.outcome === 'listed' && row.direction === 'down';
@@ -829,6 +1039,7 @@ function cardsOf(rows) {
     d90: rows.filter(r => matchesType(r, '90+')).length,
     d300: rows.filter(r => matchesType(r, '300+')).length,
     withdrawn: rows.filter(r => matchesType(r, 'withdrawn')).length,
+    checking: rows.filter(r => matchesType(r, 'checking')).length,
     under: rows.filter(r => matchesType(r, 'under')).length,
     drop: rows.filter(r => matchesType(r, 'drop')).length,
     rise: rows.filter(r => matchesType(r, 'rise')).length,
@@ -899,9 +1110,40 @@ function priceHistory(db, url, now = new Date()) {
   };
 }
 
+function chaseRow(row, now) {
+  if (!row.tracked_as && !labelForListing(row.street, row.suburb)) return false;
+  const outcome = derivedOutcome(row);
+  if (outcome === 'sold' || outcome === 'withdrawn' || outcome === 'checking') return true;
+  if (outcome !== 'listed') return false;
+  const days = daysOnMarket(row.market_time, now);
+  return days != null && days >= MIN_DAYS;
+}
+
+function groupsOf(rows) {
+  return TRACKED_SUBURBS.map(area => {
+    const mine = rows.filter(row => row.suburb === area.name);
+    return {
+      suburb: area.name,
+      area: !!area.area,
+      note: area.note || '',
+      active: mine.filter(row => row.outcome === 'listed').length,
+      d60: mine.filter(row => matchesType(row, '60-89')).length,
+      d90: mine.filter(row => matchesType(row, '90+')).length,
+      d300: mine.filter(row => matchesType(row, '300+')).length,
+      checking: mine.filter(row => row.outcome === 'checking').length,
+      withdrawn: mine.filter(row => row.outcome === 'withdrawn').length,
+      sold: mine.filter(row => row.outcome === 'sold').length,
+      under: mine.filter(row => matchesType(row, 'under')).length,
+      drop: mine.filter(row => matchesType(row, 'drop')).length,
+    };
+  });
+}
+
 function queryOpportunities(db, filters = {}, now = new Date()) {
   const grouped = historyByListing(db);
-  const all = db.prepare('SELECT * FROM oneroof_listings').all().map(row => shape(row, now, grouped.get(row.url) || []));
+  const all = db.prepare('SELECT * FROM oneroof_listings').all()
+    .filter(row => chaseRow(row, now))
+    .map(row => shape(row, now, grouped.get(row.url) || []));
   const sortKey = SORT_KEYS[filters.sort] || 'days';
   const dir = filters.dir === 'asc' ? 'asc' : 'desc';
   let rows = all;
@@ -917,10 +1159,11 @@ function queryOpportunities(db, filters = {}, now = new Date()) {
   const run = db.prepare('SELECT * FROM oneroof_runs ORDER BY id DESC LIMIT 1').get() || null;
   return {
     cards: cardsOf(all),
+    groups: groupsOf(all),
     total: all.length,
     shown: rows.length,
     rows,
-    suburbs: uniqueSorted(all.map(r => r.suburb)),
+    suburbs: TRACKED_SUBURBS.map(row => row.name),
     districts: uniqueSorted(all.map(r => r.district)),
     categories: uniqueSorted(all.map(r => r.category)),
     run,
@@ -965,6 +1208,12 @@ const CSV_COLUMNS = [
   ['matched_address', 'matched_address'],
   ['matched_listing_id', 'matched_listing_id'],
   ['verification_conflict', 'verification_conflict'],
+  ['owner_name', 'owner_name'],
+  ['owner_status', 'owner_status'],
+  ['agent_check', 'agent_check'],
+  ['agent_note', 'agent_note'],
+  ['reinz_check', 'reinz_check'],
+  ['reinz_note', 'reinz_note'],
   ['url', 'url'],
 ];
 
@@ -1015,9 +1264,11 @@ function canonHeader(h) {
 
 const HEADER_ALIASES = [
   ['address', ['address', 'property address', 'street address', 'listing address', 'full address']],
-  ['suburb', ['suburb', 'suburb name', 'suburbs']],
-  ['sale_price', ['sale price', 'sold price', 'saleprice', 'price sold', 'sale']],
-  ['sale_date', ['sale date', 'sold date', 'saledate', 'date sold', 'date of sale']],
+  ['street_number', ['street number', 'street no', 'house number']],
+  ['street_name', ['street name', 'road name']],
+  ['suburb', ['suburb', 'suburb name', 'suburbs', 'location', 'town']],
+  ['sale_price', ['sale price', 'sold price', 'saleprice', 'price sold', 'sale', 'net sale price', 'gross sale price', 'purchase price', 'consideration']],
+  ['sale_date', ['sale date', 'sold date', 'saledate', 'date sold', 'date of sale', 'contract date']],
   ['list_price', ['list price', 'listing price', 'listprice', 'asking price']],
   ['settlement_date', ['settlement date', 'settlement']],
   ['agreement_date', ['agreement date', 'unconditional date']],
@@ -1031,6 +1282,7 @@ const HEADER_ALIASES = [
   ['land_area', ['land area', 'landarea']],
   ['new_dwelling', ['new dwelling', 'new build']],
   ['sale_tenure', ['sale tenure', 'tenure']],
+  ['owner', ['owner', 'owner name', 'homeowner', 'homeowner name', 'vendor', 'vendor name', 'name']],
 ];
 
 function mapHeaders(headers) {
@@ -1060,15 +1312,46 @@ function cell(row, index, field) {
   return row[index[field]] == null ? '' : String(row[index[field]]).trim();
 }
 
+const MONTHS = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4, may: 5,
+  jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+};
+
 function parseNzDate(value) {
   const s = String(value || '').trim();
   if (!s) return null;
   let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (m) return validDate(+m[1], +m[2], +m[3]);
-  m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})/);
+  m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})$/);
+  if (m) {
+    const year = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+    return validDate(year, +m[2], +m[1]);
+  }
+  m = s.match(/^(\d{1,2})[ /.\-]+([A-Za-z]{3,9})[ /.\-]+(\d{2,4})$/);
   if (!m) return null;
+  const month = MONTHS[m[2].toLowerCase()];
+  if (!month) return null;
   const year = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
-  return validDate(year, +m[2], +m[1]);
+  return validDate(year, month, +m[1]);
+}
+
+function findTable(table, needOwner) {
+  for (let i = 0; i < Math.min(table.length, 30); i++) {
+    const index = mapHeaders(table[i]);
+    const hasAddress = index.address != null || (index.street_number != null && index.street_name != null);
+    if (!hasAddress) continue;
+    if (needOwner && index.owner == null) continue;
+    if (!needOwner && index.suburb == null) continue;
+    return { at: i, index };
+  }
+  return null;
+}
+
+function addressFromRow(row, index) {
+  const direct = cell(row, index, 'address');
+  if (direct) return direct;
+  return [cell(row, index, 'street_number'), cell(row, index, 'street_name')].filter(Boolean).join(' ').trim();
 }
 
 function validDate(y, m, d) {
@@ -1081,10 +1364,11 @@ function validDate(y, m, d) {
 function importReinzCsv(db, text) {
   const table = parseCsv(text);
   if (!table.length) return { error: 'The CSV is empty' };
-  const index = mapHeaders(table[0]);
-  if (index.address == null || index.suburb == null) {
+  const found = findTable(table, false);
+  if (!found) {
     return { error: 'The CSV needs Address and Suburb columns. Export it from the REINZ Statistics Portal.' };
   }
+  const index = found.index;
   const uploadedAt = aucklandIso(new Date());
   const insert = db.prepare(`INSERT INTO reinz_sales (
     address, suburb, address_key, suburb_key, sale_price, sale_date, list_price, settlement_date, agreement_date,
@@ -1104,10 +1388,17 @@ function importReinzCsv(db, text) {
   let inserted = 0;
   let skipped = 0;
   const tx = db.transaction(() => {
-    for (const row of table.slice(1)) {
+    for (const row of table.slice(found.at + 1)) {
       if (inserted + skipped > 20000) break;
-      const suburb = cell(row, index, 'suburb');
-      const addressText = cell(row, index, 'address');
+      let suburb = cell(row, index, 'suburb');
+      const addressText = addressFromRow(row, index);
+      if (!suburb) {
+        const known = TRACKED_SUBURBS.find(item => {
+          const name = normaliseSuburb(item.name);
+          return name && (normaliseAddress(addressText) === name || normaliseAddress(addressText).endsWith(' ' + name));
+        });
+        if (known) suburb = known.name;
+      }
       if (!addressText || !suburb) { skipped++; continue; }
       const info = insert.run({
         address: addressText,
@@ -1139,27 +1430,48 @@ function importReinzCsv(db, text) {
   return { ok: true, inserted, skipped, sold: matched.sold, sales: db.prepare('SELECT COUNT(*) AS n FROM reinz_sales').get().n };
 }
 
+function listingAddressKey(row) {
+  return addressKey(row.street || row.address || '', row.suburb || '');
+}
+
+function pickSaleMatch(candidates, saleSuburb) {
+  if (!candidates.length) return null;
+  const strict = candidates.filter(row => suburbsCompatible(row.suburb, saleSuburb));
+  if (strict.length === 1) return strict[0];
+  if (strict.length > 1) return null;
+  if (candidates.length === 1 && (isCityOnly(saleSuburb) || suburbClose(candidates[0].suburb, saleSuburb))) return candidates[0];
+  return null;
+}
+
 function matchSales(db) {
-  const sales = db.prepare(`SELECT id, address_key, suburb_key, sale_price, sale_date
-    FROM reinz_sales WHERE address_key != '' AND suburb_key != ''
+  const sales = db.prepare(`SELECT id, address, suburb, address_key, suburb_key, sale_price, sale_date
+    FROM reinz_sales WHERE address_key != ''
     ORDER BY sale_date DESC, id DESC`).all();
-  const best = new Map();
-  for (const sale of sales) {
-    const key = sale.address_key + '|' + sale.suburb_key;
-    if (!best.has(key)) best.set(key, sale);
+  const listings = db.prepare(`SELECT url, street, suburb, disappeared_at, tracked_as
+    FROM oneroof_listings WHERE disappeared_at IS NOT NULL AND tracked_as IS NOT NULL`).all();
+  const byAddress = new Map();
+  for (const row of listings) {
+    const key = listingAddressKey(row);
+    if (!key) continue;
+    if (!byAddress.has(key)) byAddress.set(key, []);
+    byAddress.get(key).push(row);
   }
-  const listings = db.prepare('SELECT url, address_key, suburb_key, disappeared_at FROM oneroof_listings').all();
-  const markSold = db.prepare(`UPDATE oneroof_listings SET outcome='sold', sale_id=?, sale_price=?, sale_date=? WHERE url=?`);
-  const markWithdrawn = db.prepare(`UPDATE oneroof_listings SET outcome='withdrawn', sale_id=NULL, sale_price=NULL, sale_date=NULL WHERE url=?`);
   let sold = 0;
+  const seen = new Set();
   const tx = db.transaction(() => {
-    for (const row of listings) {
-      if (!row.disappeared_at) continue;
-      const sale = best.get((row.address_key || '') + '|' + (row.suburb_key || ''));
-      if (sale) {
-        markSold.run(sale.id, sale.sale_price, sale.sale_date, row.url);
-        sold++;
-      } else markWithdrawn.run(row.url);
+    for (const sale of sales) {
+      const row = pickSaleMatch(byAddress.get(sale.address_key) || [], sale.suburb);
+      if (!row || seen.has(row.url)) continue;
+      seen.add(row.url);
+      const saved = recordReinzResult(db, row.url, {
+        result: 'sold',
+        sale_price: sale.sale_price,
+        sale_date: sale.sale_date,
+        source_note: 'REINZ sales CSV',
+        source: 'REINZ sales CSV',
+        sale_id: sale.id,
+      });
+      if (saved && saved.ok) sold++;
     }
   });
   tx();
@@ -1287,6 +1599,315 @@ async function collectSuburb(db, suburb, ctx) {
   };
 }
 
+function recordReinzResult(db, url, input) {
+  const row = db.prepare('SELECT * FROM oneroof_listings WHERE url=?').get(url);
+  if (!row) return { error: 'Listing not found', status: 404 };
+  if (!row.disappeared_at) return { error: 'This listing is still on OneRoof', status: 400 };
+  if (!row.tracked_as) return { error: 'This listing is outside the tracked suburbs', status: 400 };
+  const result = input.result === 'withdrawn' || input.result === 'withdrawn_confirmed' ? 'not_sold' : input.result;
+  if (result !== 'sold' && result !== 'not_sold') return { error: 'Result must be sold or not_sold', status: 400 };
+  const note = clipText(input.source_note, 500);
+  if (!note) return { error: 'A source note is required', status: 400 };
+  let saleDate = null;
+  let salePrice = null;
+  if (result === 'sold') {
+    if (input.sale_date) {
+      saleDate = parseNzDate(input.sale_date);
+      if (!saleDate) return { error: 'Sale date must be a real date', status: 400 };
+    }
+    if (input.sale_price != null && input.sale_price !== '') {
+      salePrice = parseMoney(input.sale_price);
+      if (salePrice == null) return { error: 'Sale price is not a price', status: 400 };
+    }
+  }
+  db.prepare(`UPDATE oneroof_listings SET
+    reinz_check=?, reinz_source=?, reinz_note=?, reinz_checked_at=?,
+    sale_id=COALESCE(?, sale_id),
+    sale_price=CASE WHEN ? = 1 AND ? IS NOT NULL THEN ? ELSE sale_price END,
+    sale_date=CASE WHEN ? = 1 AND ? IS NOT NULL THEN ? ELSE sale_date END
+    WHERE url=?`).run(
+    result,
+    clipText(input.source || 'REINZ', 80) || 'REINZ',
+    note,
+    aucklandIso(new Date()),
+    input.sale_id || null,
+    result === 'sold' ? 1 : 0, salePrice, salePrice,
+    result === 'sold' ? 1 : 0, saleDate, saleDate,
+    url
+  );
+  const outcome = writeOutcome(db, url);
+  const updated = db.prepare('SELECT * FROM oneroof_listings WHERE url=?').get(url);
+  return {
+    ok: true,
+    url,
+    address: updated.street,
+    suburb: updated.tracked_as,
+    reinz_check: result,
+    outcome,
+    status: statusLabel(outcome),
+    sale_date: updated.sale_date || null,
+    sale_price: updated.sale_price == null ? null : updated.sale_price,
+    on_outreach: outcome === 'withdrawn',
+  };
+}
+
+function findReinzTarget(db, body) {
+  const url = String(body && body.url || '').trim();
+  if (url) {
+    const row = db.prepare('SELECT * FROM oneroof_listings WHERE url=?').get(url);
+    return row || null;
+  }
+  const address = String(body && body.address || '').trim();
+  const suburb = String(body && body.suburb || '').trim();
+  if (!address) return null;
+  const key = addressKey(address, suburb);
+  const rows = db.prepare(`SELECT * FROM oneroof_listings
+    WHERE disappeared_at IS NOT NULL AND tracked_as IS NOT NULL`).all()
+    .filter(row => listingAddressKey(row) === key);
+  if (!rows.length) return null;
+  if (!suburb || isCityOnly(suburb)) return rows.length === 1 ? rows[0] : { ambiguous: true };
+  const strict = rows.filter(row => suburbsCompatible(row.suburb, suburb) || suburbClose(row.suburb, suburb));
+  if (strict.length === 1) return strict[0];
+  if (strict.length > 1) return { ambiguous: true };
+  return rows.length === 1 ? rows[0] : { ambiguous: true };
+}
+
+function submitReinzResult(db, body) {
+  const target = findReinzTarget(db, body || {});
+  if (target && target.ambiguous) return { error: 'More than one listing matches that address', status: 409 };
+  if (!target) return { error: 'Listing not found', status: 404 };
+  return recordReinzResult(db, target.url, body || {});
+}
+
+function reinzPending(db, now = new Date()) {
+  const checks = queryOpportunities(db, {}, now).rows
+    .filter(row => row.reinz_check === 'pending')
+    .map(row => ({
+      url: row.url,
+      address: row.street,
+      suburb: row.suburb,
+      oneroof_suburb: row.oneroof_suburb,
+      agent: row.agent_names,
+      agency: row.office_name,
+      detected_at: row.disappeared_at,
+      days_on_market: row.days,
+      last_asking_price: row.asking,
+      last_search_price: row.price_search,
+      last_price_display: row.price_display,
+      agent_check: row.agent_check || 'pending',
+      agent_check_source: row.agent_source,
+      agent_check_note: row.agent_note,
+      reinz_check: 'pending',
+      status: row.status,
+      outcome: row.outcome,
+    }));
+  return { count: checks.length, checks };
+}
+
+function contactNote(row) {
+  const street = row.street || 'the property';
+  const suburb = row.suburb || 'the area';
+  const hello = row.owner_name ? `Hi ${String(row.owner_name).trim()},` : 'Hi,';
+  return `${hello} it's Gary Bal from Harcourts TGB Group. I see ${street} in ${suburb} is no longer listed for sale. If a plain update on what similar homes nearby have been selling for would help, I am happy to talk it through. You can reach me at a time that suits you. Gary Bal, Harcourts TGB Group`;
+}
+
+function withNote(row) {
+  return {
+    ...row,
+    owner_status: row.owner_name ? 'named' : 'owner name needed',
+    contact_note: contactNote(row),
+    withdrawn_at: row.disappeared_at || null,
+  };
+}
+
+function outreachPayload(db, now = new Date()) {
+  const rows = queryOpportunities(db, {}, now).rows;
+  return {
+    outreach: rows.filter(row => row.outcome === 'withdrawn').map(withNote),
+    checking: rows.filter(row => row.outcome === 'checking').map(withNote),
+  };
+}
+
+const OUTREACH_COLUMNS = [
+  ['owner_name', 'owner_name'],
+  ['owner_status', 'owner_status'],
+  ['address', 'street'],
+  ['suburb', 'suburb'],
+  ['agent', 'agent_names'],
+  ['phone', 'agent_phones'],
+  ['agency', 'office_name'],
+  ['days_on_market', 'days'],
+  ['last_asking_price', 'asking'],
+  ['last_search_price', 'price_search'],
+  ['price_display', 'price_display'],
+  ['withdrawn_date', 'disappeared_at'],
+  ['contact_note', 'contact_note'],
+  ['agent_check', 'agent_check'],
+  ['reinz_check', 'reinz_check'],
+  ['url', 'url'],
+];
+
+function outreachCsv(rows) {
+  const head = OUTREACH_COLUMNS.map(([name]) => name).join(',');
+  const body = rows.map(row => OUTREACH_COLUMNS.map(([, key]) => csvEsc(row[key])).join(','));
+  return [head, ...body].join('\n') + '\n';
+}
+
+function setOwner(db, url, name) {
+  const row = db.prepare('SELECT url, tracked_as FROM oneroof_listings WHERE url=?').get(String(url || ''));
+  if (!row) return { error: 'Listing not found', status: 404 };
+  if (!row.tracked_as) return { error: 'This listing is outside the tracked suburbs', status: 400 };
+  const clean = clipText(name, 120);
+  db.prepare('UPDATE oneroof_listings SET owner_name=? WHERE url=?').run(clean || null, row.url);
+  return { ok: true, url: row.url, owner_name: clean || null, owner_status: clean ? 'named' : 'owner name needed' };
+}
+
+function importOwners(db, text) {
+  const table = parseCsv(text);
+  if (!table.length) return { error: 'The CSV is empty' };
+  const found = findTable(table, true);
+  if (!found) return { error: 'The CSV needs Address and Owner columns. Suburb helps when two homes share a street number.' };
+  const listings = db.prepare('SELECT url, street, suburb, tracked_as FROM oneroof_listings WHERE tracked_as IS NOT NULL').all();
+  let matched = 0;
+  let skipped = 0;
+  let unmatched = 0;
+  const tx = db.transaction(() => {
+    for (const row of table.slice(found.at + 1)) {
+      if (matched + skipped + unmatched > 20000) break;
+      const address = addressFromRow(row, found.index);
+      const suburb = cell(row, found.index, 'suburb');
+      const owner = clipText(cell(row, found.index, 'owner'), 120);
+      if (!address || !owner) { skipped++; continue; }
+      const key = addressKey(address, suburb);
+      const hits = listings.filter(item => listingAddressKey(item) === key);
+      let pool = hits;
+      if (suburb && !isCityOnly(suburb)) pool = hits.filter(item => suburbsCompatible(item.suburb, suburb) || suburbClose(item.suburb, suburb));
+      if (pool.length === 1) {
+        db.prepare('UPDATE oneroof_listings SET owner_name=? WHERE url=?').run(owner, pool[0].url);
+        matched++;
+      } else unmatched++;
+    }
+  });
+  tx();
+  return { ok: true, matched, skipped, unmatched };
+}
+
+function agencyList() {
+  return verification.AGENCIES.concat([{
+    key: 'century21',
+    name: 'Century 21',
+    match: /century\s*21|\bc21\b/i,
+    hosts: ['century21.co.nz'],
+    search: (street, suburb) => `https://www.century21.co.nz/property-search?q=${encodeURIComponent(`${street} ${suburb}`)}`,
+  }]);
+}
+
+function agencyForOffice(officeName) {
+  const text = String(officeName || '');
+  return agencyList().find(agency => agency.match.test(text)) || null;
+}
+
+function verdictFromPage(found, source, label) {
+  if (!found) return { status: 'inconclusive', source, note: `${label} could not be read. A failed check is not a withdrawal.` };
+  if (found.category === 'confirmed_sold') {
+    return { status: 'sold', source, note: `${label} shows this address as sold. ${found.evidence_excerpt || ''}`.trim() };
+  }
+  if (found.category === 'still_active') {
+    return { status: 'inconclusive', source, note: `${label} still shows this address for sale. Left inconclusive.` };
+  }
+  if (found.conflict || !found.matched_address || found.category === 'unverified') {
+    return { status: 'inconclusive', source, note: found.conflict || found.note || `${label} did not show this address. A missing page is not a withdrawal.` };
+  }
+  if (found.category === 'confirmed_withdrawn') {
+    return { status: 'not_sold', source, note: found.note || `${label} shows this address as withdrawn and does not show it as sold.` };
+  }
+  return { status: 'inconclusive', source, note: found.note || `${label} was inconclusive.` };
+}
+
+function saveAgentCheck(db, url, result, nowIso) {
+  db.prepare(`UPDATE oneroof_listings SET agent_check=?, agent_source=?, agent_note=?, agent_checked_at=? WHERE url=?`)
+    .run(result.status, result.source || null, clipText(result.note, 500) || null, nowIso, url);
+  return writeOutcome(db, url);
+}
+
+async function reviewLeaves(db, ctx) {
+  const pending = db.prepare(`SELECT * FROM oneroof_listings
+    WHERE disappeared_at IS NOT NULL AND tracked_as IS NOT NULL
+      AND reinz_check IS NOT NULL
+      AND (agent_check IS NULL OR agent_check='pending' OR agent_check='inconclusive')`).all();
+  if (!pending.length) return { checked: 0, sold: 0 };
+  const soldHits = new Map();
+  const slugs = [...new Set(pending.map(row => row.search_slug).filter(Boolean))];
+  for (const slug of slugs) {
+    const soldUrl = soldSearchUrl(slug);
+    if (!soldUrl) continue;
+    if (ctx.polite) await ctx.polite();
+    ctx.log(`[opportunities] GET ${soldUrl}`);
+    const fetched = await fetchHtml(soldUrl, ctx);
+    if (fetched.blocked || !fetched.html) {
+      ctx.log(`[opportunities] OneRoof sold search unavailable for ${slug}`);
+      continue;
+    }
+    const parsed = parseOneRoofHtml(fetched.html);
+    for (const rec of parsed.listings) {
+      if (!/\bsold\b/i.test(`${rec.price_bold || ''} ${rec.price_light || ''}`)) continue;
+      const key = addressKey(rec.street, rec.suburb) + '|' + canonSuburb(rec.suburb);
+      if (!soldHits.has(key)) soldHits.set(key, { ...rec, source: soldUrl });
+    }
+  }
+  let sold = 0;
+  let checked = 0;
+  for (const row of pending) {
+    const hit = soldHits.get(addressKey(row.street, row.suburb) + '|' + canonSuburb(row.suburb));
+    let result = { status: 'inconclusive', source: '', note: 'No supported reading yet. A failed check is not a withdrawal.' };
+    if (hit) {
+      result = {
+        status: 'sold',
+        source: hit.source,
+        note: `OneRoof sold search lists ${hit.street}${hit.price_light ? ` (${hit.price_light})` : ''}.`,
+      };
+    } else {
+      const agency = agencyForOffice(row.office_name);
+      if (!agency) {
+        result = { status: 'inconclusive', source: '', note: `No supported public website for ${row.office_name || 'this office'}. Left inconclusive.` };
+      } else {
+        const source = agency.search(row.street || '', row.suburb || '');
+        try {
+          if (ctx.polite) await ctx.polite();
+          ctx.log(`[opportunities] GET ${source}`);
+          const fetched = await verification.fetchPublic(source, {
+            fetchImpl: ctx.fetchImpl,
+            lookup: ctx.lookup,
+            timeoutMs: 15000,
+          }, agency.hosts);
+          if (fetched.status === 200 && !looksBlocked(fetched.status, fetched.html)) {
+            result = verdictFromPage(verification.classifyPage(fetched.html, row), fetched.url, agency.name);
+          } else {
+            result = { status: 'inconclusive', source, note: `${agency.name} returned HTTP ${fetched.status}. A failed check is not a withdrawal.` };
+          }
+        } catch (err) {
+          result = { status: 'inconclusive', source, note: `Could not read ${agency.name}. A failed check is not a withdrawal.` };
+        }
+      }
+      if (result.status !== 'sold') {
+        try {
+          if (ctx.polite) await ctx.polite();
+          const fetched = await fetchHtml(row.url, ctx);
+          if (!fetched.blocked && fetched.html) {
+            const pageVerdict = verdictFromPage(verification.classifyPage(fetched.html, row), row.url, 'OneRoof');
+            if (pageVerdict.status === 'sold') result = pageVerdict;
+          }
+        } catch (err) { /* keep the agency result */ }
+      }
+    }
+    saveAgentCheck(db, row.url, result, ctx.nowIso);
+    checked++;
+    if (result.status === 'sold') sold++;
+    if (ctx.onReview) ctx.onReview({ done: checked, total: pending.length, street: row.street });
+  }
+  return { checked, sold };
+}
+
 function createRunner(opts) {
   const db = opts.db;
   const log = opts.log || (() => {});
@@ -1354,12 +1975,16 @@ function createRunner(opts) {
       now,
       nowIso,
       snapDate,
+      slugs: new Set(suburbList.map(suburb => suburb.slug)),
       polite: async () => {
         if (firstRequest) { firstRequest = false; return; }
         await sleep(delayMs);
       },
       onDetail: (info) => {
         update(`Search prices ${info.done}/${info.total}${info.street ? ' · ' + info.street : ''}`);
+      },
+      onReview: (info) => {
+        update(`Sold checks ${info.done}/${info.total}${info.street ? ' · ' + info.street : ''}`);
       },
       onPage: (infoPage) => {
         const pageNote = infoPage.totals != null ? ` of about ${Math.ceil(infoPage.totals / PAGE_SIZE)}` : '';
@@ -1388,6 +2013,9 @@ function createRunner(opts) {
       }
       const detail = await hydrateDetails(db, ctx);
       if (detail.stopped) return finish('blocked', detail.message);
+      let reviewed = { checked: 0, sold: 0 };
+      try { reviewed = await reviewLeaves(db, ctx); }
+      catch (err) { log(`[opportunities] sold check error ${err && err.message ? err.message : err}`); }
       const suburbWord = progress.done === 1 ? 'suburb' : 'suburbs';
       const priceNote = detail.total
         ? `Search prices updated for ${detail.done} of ${detail.total} listings.`
@@ -1395,7 +2023,10 @@ function createRunner(opts) {
       const incompleteNote = progress.incomplete
         ? ` ${progress.incomplete} suburb ${progress.incomplete === 1 ? 'crawl was' : 'crawls were'} incomplete, so those missing homes were not marked disappeared.`
         : '';
-      return finish('ok', `Saved ${progress.seen} listings across ${progress.done} ${suburbWord}. ${progress.disappeared} disappeared. ${priceNote}${incompleteNote}`);
+      const checkNote = reviewed.checked
+        ? ` Agent or OneRoof sold checks ran for ${reviewed.checked} homes that left the market (${reviewed.sold} shown as sold). REINZ checks stay pending until a result is posted.`
+        : '';
+      return finish('ok', `Saved ${progress.seen} listings across ${progress.done} ${suburbWord}. ${progress.disappeared} disappeared. ${priceNote}${incompleteNote}${checkNote}`);
     } catch (err) {
       const message = err && err.message ? err.message : 'Collection failed';
       log(`[opportunities] error ${message}`);
@@ -1446,7 +2077,7 @@ if (require.main === module) {
     const needle = only.toLowerCase();
     suburbs = suburbs.filter(s => s.slug === only || normaliseSuburb(s.suburb) === normaliseSuburb(only));
     if (!suburbs.length) {
-      console.error('Unknown suburb. Pass a slug such as suburb_favona-manukau-city-2360');
+      console.error('Unknown suburb. Pass a slug such as suburb_manurewa-manukau-city-679');
       process.exit(1);
     }
   }
@@ -1459,7 +2090,12 @@ if (require.main === module) {
 }
 
 module.exports = {
+  MIN_DAYS,
   loadSuburbs,
+  trackedSuburbs,
+  labelForListing,
+  suburbsCompatible,
+  canonSuburb,
   migrate,
   parseOneRoofHtml,
   parseMoney,
@@ -1480,6 +2116,15 @@ module.exports = {
   toCsv,
   rowsForExport,
   reasonFor,
+  contactNote,
+  outreachPayload,
+  outreachCsv,
+  reinzPending,
+  submitReinzResult,
+  recordReinzResult,
+  setOwner,
+  importOwners,
+  reviewLeaves,
   createRunner,
   nextAucklandHour,
   aucklandIso,

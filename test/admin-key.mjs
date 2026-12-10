@@ -108,6 +108,13 @@ test('the admin key opens admin API routes and the login report, and cookies sti
     const bearer = { Authorization: `bearer ${KEY}`, 'Content-Type': 'application/json' };
     const status = await hit(app.base, '/api/admin/opportunities/verification/status', { headers: bearer });
     assert.equal(status.status, 200);
+    const pending = await hit(app.base, '/api/admin/opportunities/reinz/pending', { headers: { 'X-Admin-Key': KEY } });
+    assert.equal(pending.status, 200);
+    assert.ok(Array.isArray(pending.json.checks));
+    const missingNote = await hit(app.base, '/api/admin/opportunities/reinz/result', {
+      method: 'POST', headers: bearer, body: JSON.stringify({ result: 'sold' }),
+    });
+    assert.equal(missingNote.status, 404);
     const report = await hit(app.base, '/api/admin/opportunities/verification/report', {
       headers: { 'X-Admin-Key': KEY },
     });
