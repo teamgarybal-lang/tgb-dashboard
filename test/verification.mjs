@@ -251,6 +251,76 @@ test('verification confirms only explicit evidence, resumes, and keeps an audit 
   assert.match(footer.error, /street/);
 });
 
+test('a later empty or failed check does not wipe confirmed sold evidence', async () => {
+  const db = memoryDb();
+  fullCrawl(db);
+  const cox = listing();
+  opportunities.saveSuburb(db, [cox], {
+    searchSlug: 'suburb_manurewa-manukau-city-679',
+    nowIso: '2026-11-01T05:00:00+13:00', snapDate: '2026-11-01', now: new Date('2026-11-01T05:00:00+13:00'),
+  });
+  opportunities.saveSuburb(db, [], {
+    searchSlug: 'suburb_manurewa-manukau-city-679',
+    nowIso: '2026-11-06T05:00:00+13:00', snapDate: '2026-11-06', now: new Date('2026-11-06T05:00:00+13:00'),
+  });
+  verification.applyVerdict(db, {
+    listing_url: cox.url,
+    category: 'confirmed_sold',
+    agency_key: 'barfoot',
+    source_url: 'https://www.barfoot.co.nz/property/residential/manukau-city/manurewa/house/1',
+    checked_at: '2026-12-30T07:40:00+13:00',
+    evidence_excerpt: 'Sold 124 Coxhead Road, Manurewa Dec 2026',
+    matched_address: '124 Coxhead Road',
+    matched_listing_id: '1',
+    actor: 'restore',
+  });
+  const checker = verification.createChecker({
+    db,
+    delayMs: 0,
+    sleep: async () => {},
+    log: () => {},
+    lookup: async () => ['1.1.1.1'],
+    fetchImpl: async () => ({ status: 404, headers: { get: () => '' }, text: async () => 'missing' }),
+  });
+  const done = await checker.start('routine').done;
+  assert.equal(done.status, 'ok');
+  const saved = db.prepare('SELECT category, evidence_excerpt, source_url FROM oneroof_listing_checks WHERE listing_url=?').get(cox.url);
+  assert.equal(saved.category, 'confirmed_sold');
+  assert.match(saved.evidence_excerpt, /Sold 124 Coxhead Road/);
+  assert.match(saved.source_url, /barfoot\.co\.nz/);
+  const events = db.prepare('SELECT note FROM oneroof_verification_events WHERE listing_url=? ORDER BY id').all(cox.url);
+  assert.match(events.at(-1).note, /Kept confirmed sold/);
+});
+
+test('the 30 December sold restore fills unverified rows and leaves Lot evidence in place', () => {
+  const db = memoryDb();
+  const lot = listing({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa/lot-1-48-heybridge-street/LOT1',
+    street: 'Lot 1/48 Heybridge Street',
+    suburb: 'Manurewa',
+  });
+  opportunities.saveSuburb(db, [lot], {
+    searchSlug: 'suburb_manurewa-manukau-city-679',
+    nowIso: '2026-12-01T05:00:00+13:00', snapDate: '2026-12-01', now: new Date('2026-12-01T05:00:00+13:00'),
+    complete: false,
+  });
+  verification.applyVerdict(db, {
+    listing_url: lot.url,
+    category: 'unverified',
+    checked_at: '2026-12-28T21:00:00+13:00',
+    actor: 'job',
+    note: 'Left unverified.',
+  });
+  const result = opportunities.restoreVerifiedSold(db);
+  assert.ok(result.properties >= 207);
+  const saved = db.prepare('SELECT category, source_url, evidence_excerpt FROM oneroof_listing_checks WHERE listing_url=?').get(lot.url);
+  assert.equal(saved.category, 'confirmed_sold');
+  assert.match(saved.source_url, /barfoot\.co\.nz/);
+  const view = opportunities.queryOpportunities(db, {}, new Date('2026-12-30T08:00:00+13:00'));
+  assert.equal(view.rows.some(row => row.street === 'Lot 1/48 Heybridge Street'), false);
+  assert.equal(db.prepare('SELECT street FROM oneroof_listings WHERE url=?').get(lot.url).street, 'Lot 1/48 Heybridge Street');
+});
+
 function launch(data, port) {
   let logs = '';
   const server = spawn(process.execPath, ['server.js'], {

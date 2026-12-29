@@ -108,6 +108,40 @@ function loadSuburbs() {
   }));
 }
 
+// Turn the names Gary picked into the OneRoof searches that must run.
+// Addison is read from the Takanini search. Peppertree and Clinton Park have
+// no suburb page, so those two still need every tracked search.
+function resolveScanSuburbs(selected) {
+  const names = [];
+  const keys = new Set();
+  for (const value of selected || []) {
+    const row = suburbRecord(value);
+    if (!row) return { error: `Unknown suburb: ${value}` };
+    if (keys.has(row.key)) continue;
+    keys.add(row.key);
+    names.push(row.name);
+  }
+  if (!names.length) return { error: 'Pick at least one suburb' };
+  const slugs = new Set();
+  let areaWide = false;
+  for (const row of TRACKED_SUBURBS) {
+    if (!keys.has(row.key)) continue;
+    if (row.slug) slugs.add(row.slug);
+    else if (row.parent) {
+      const parent = TRACKED_SUBURBS.find(item => item.key === row.parent);
+      if (parent && parent.slug) slugs.add(parent.slug);
+    } else areaWide = true;
+  }
+  const suburbs = areaWide ? loadSuburbs() : loadSuburbs().filter(item => slugs.has(item.slug));
+  if (!suburbs.length) return { error: 'Those suburbs have no OneRoof search to run' };
+  return {
+    suburbs,
+    names,
+    areaWide,
+    full: suburbs.length === loadSuburbs().length,
+  };
+}
+
 function trackedSuburbs() {
   return TRACKED_SUBURBS.map(row => ({
     name: row.name,
@@ -417,6 +451,7 @@ CREATE INDEX IF NOT EXISTS oneroof_price_history_listing ON oneroof_price_histor
   ensureColumn(db, 'oneroof_listings', 'price_text_at_fetch', 'TEXT');
   ensureColumn(db, 'oneroof_snapshots', 'price_search', 'INTEGER');
   ensureColumn(db, 'oneroof_runs', 'full_complete', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'oneroof_runs', 'scope', 'TEXT');
   ensureColumn(db, 'oneroof_listings', 'agent_check', 'TEXT');
   ensureColumn(db, 'oneroof_listings', 'agent_source', 'TEXT');
   ensureColumn(db, 'oneroof_listings', 'agent_note', 'TEXT');
@@ -496,7 +531,7 @@ function listingCopy(raw) {
 
 function buildYearOf(raw) {
   if (!raw) return null;
-  for (const key of ['build_year', 'yearBuilt', 'builtYear', 'buildYear']) {
+  for (const key of ['build_year', 'yearBuilt', 'builtYear', 'buildYear', 'buildingAge', 'building_age']) {
     const year = intOrNull(raw[key]);
     if (year && year >= 1900 && year <= 2100) return year;
   }
@@ -505,13 +540,18 @@ function buildYearOf(raw) {
 
 function isNewHouseFlag(raw) {
   if (!raw) return false;
-  const flag = raw.new_house != null ? raw.new_house : raw.newHouse;
-  return flag === true || flag === 1 || flag === 'true' || flag === '1';
+  const flags = [raw.new_house, raw.newHouse, raw.isLandHome, raw.is_land_home, raw.isProject, raw.is_project];
+  return flags.some(flag => flag === true || flag === 1 || flag === 'true' || flag === '1');
+}
+
+function isLotAddress(street) {
+  return /\blot\s*\d+/i.test(String(street || ''));
 }
 
 // Null when the home is an existing house. A string is the reason it is a new build.
 function newBuildReason(row, now = new Date()) {
   if (!row) return null;
+  if (isLotAddress(row.street)) return 'Lot address';
   if (isNewHouseFlag(row)) return 'OneRoof new house flag';
   const typeHay = textHay([row.category, row.listing_type].filter(Boolean).join(' '));
   for (const type of NEW_BUILD.propertyTypes) {
@@ -655,7 +695,7 @@ function recordFrom(raw, refs) {
     district: raw.district ? decodeEntities(raw.district).trim() : null,
     region: raw.region ? String(raw.region) : null,
     category: raw.category ? String(raw.category) : null,
-    listing_type: raw.type ? String(raw.type) : null,
+    listing_type: raw.type ? String(raw.type) : (raw.listing_type ? String(raw.listing_type) : null),
     bedrooms: intOrNull(raw.bedrooms),
     bathrooms: intOrNull(raw.bathrooms),
     carspaces: intOrNull(raw.carspaces),
@@ -679,6 +719,8 @@ function recordFrom(raw, refs) {
     new_house: isNewHouseFlag(raw) ? 1 : 0,
     listing_text: listingCopy(raw),
     build_year: buildYearOf(raw),
+    isLandHome: raw.isLandHome,
+    isProject: raw.isProject,
   };
 }
 
@@ -1248,6 +1290,10 @@ function queryOpportunities(db, filters = {}, now = new Date()) {
   const dir = filters.dir === 'asc' ? 'asc' : 'desc';
   let rows = all;
   if (filters.suburb) rows = rows.filter(r => r.suburb === filters.suburb);
+  if (filters.suburbs) {
+    const want = new Set(String(filters.suburbs).split(',').map(name => name.trim()).filter(Boolean));
+    if (want.size) rows = rows.filter(r => want.has(r.suburb));
+  }
   if (filters.district) rows = rows.filter(r => r.district === filters.district);
   if (filters.category) rows = rows.filter(r => r.category === filters.category);
   if (filters.type) rows = rows.filter(r => matchesType(r, filters.type));
@@ -1864,6 +1910,61 @@ function setOwner(db, url, name) {
   return { ok: true, url: row.url, owner_name: clean || null, owner_status: clean ? 'named' : 'owner name needed' };
 }
 
+function restoreVerifiedSold(db, filePath) {
+  const present = db.prepare("SELECT 1 AS n FROM sqlite_master WHERE type='table' AND name='oneroof_listing_checks'").get();
+  if (!present) return { restored: 0, matched: 0, missing: 0 };
+  const src = filePath || path.join(__dirname, 'data', 'verified-sold-2026-12-30.csv');
+  if (!fs.existsSync(src)) return { restored: 0, matched: 0, missing: 0 };
+  const table = parseCsv(fs.readFileSync(src, 'utf8'));
+  if (table.length < 2) return { restored: 0, matched: 0, missing: 0 };
+  const headers = table[0].map(canonHeader);
+  const addressAt = headers.indexOf('address');
+  const suburbAt = headers.indexOf('suburb');
+  const urlAt = headers.indexOf('evidence url');
+  const titleAt = headers.indexOf('current page title');
+  const checkedAt = headers.indexOf('rechecked at');
+  if (addressAt < 0 || suburbAt < 0) return { restored: 0, matched: 0, missing: 0 };
+  const listings = db.prepare('SELECT url, street, suburb FROM oneroof_listings').all();
+  const existing = db.prepare('SELECT category FROM oneroof_listing_checks WHERE listing_url=?');
+  let restored = 0;
+  let matched = 0;
+  let missing = 0;
+  for (const row of table.slice(1)) {
+    const address = String(row[addressAt] || '').trim();
+    const suburb = String(row[suburbAt] || '').trim();
+    if (!address) continue;
+    const key = addressKey(address, suburb);
+    const hits = listings.filter(item => addressKey(item.street, item.suburb) === key
+      && (!suburb || suburbsCompatible(item.suburb, suburb) || suburbClose(item.suburb, suburb) || normaliseSuburb(item.suburb) === normaliseSuburb(suburb)));
+    if (!hits.length) { missing++; continue; }
+    matched += hits.length;
+    const sourceUrl = urlAt >= 0 ? String(row[urlAt] || '').trim() : '';
+    const excerpt = titleAt >= 0 ? String(row[titleAt] || '').trim() : `${address} Sold`;
+    const checked = checkedAt >= 0 && row[checkedAt] ? String(row[checkedAt]).trim() : new Date().toISOString();
+    for (const hit of hits) {
+      const current = existing.get(hit.url);
+      if (current && current.category === 'confirmed_sold') continue;
+      if (current && (current.category === 'confirmed_withdrawn' || current.category === 'still_active')) continue;
+      verification.applyVerdict(db, {
+        listing_url: hit.url,
+        category: 'confirmed_sold',
+        agency_key: null,
+        source_url: sourceUrl || null,
+        checked_at: checked,
+        evidence_excerpt: excerpt,
+        matched_address: address,
+        matched_listing_id: '',
+        conflict: null,
+        note: 'Restored from the 30 December 2026 agency-page recheck.',
+        actor: 'restore',
+        run_id: null,
+      });
+      restored++;
+    }
+  }
+  return { restored, matched, missing, properties: table.length - 1 };
+}
+
 function importOwners(db, text) {
   const table = parseCsv(text);
   if (!table.length) return { error: 'The CSV is empty' };
@@ -1933,11 +2034,15 @@ function saveAgentCheck(db, url, result, nowIso) {
 }
 
 async function reviewLeaves(db, ctx) {
-  const pending = db.prepare(`SELECT * FROM oneroof_listings
+  let pending = db.prepare(`SELECT * FROM oneroof_listings
     WHERE disappeared_at IS NOT NULL AND tracked_as IS NOT NULL
       AND excluded_reason IS NULL
       AND reinz_check IS NOT NULL
       AND (agent_check IS NULL OR agent_check='pending' OR agent_check='inconclusive')`).all();
+  if (ctx.partial && ctx.slugs) pending = pending.filter(row => !row.search_slug || ctx.slugs.has(row.search_slug));
+  if (ctx.scopeNames && ctx.scopeNames.size) {
+    pending = pending.filter(row => ctx.scopeNames.has(row.tracked_as) || ctx.scopeNames.has(row.suburb));
+  }
   if (!pending.length) return { checked: 0, sold: 0 };
   const soldHits = new Map();
   const slugs = [...new Set(pending.map(row => row.search_slug).filter(Boolean))];
@@ -2017,7 +2122,7 @@ function createRunner(opts) {
   const fetchImpl = opts.fetchImpl || globalThis.fetch;
   const sleep = opts.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
   const delayMs = opts.delayMs == null ? 2000 : opts.delayMs;
-  const suburbList = opts.suburbs || loadSuburbs();
+  const defaultSuburbs = opts.suburbs || loadSuburbs();
   let inflight = null;
 
   function status() {
@@ -2028,7 +2133,7 @@ function createRunner(opts) {
         status: running ? 'running' : 'never',
         running,
         suburbs_done: 0,
-        suburbs_total: suburbList.length,
+        suburbs_total: defaultSuburbs.length,
         listings_seen: 0,
         pages_fetched: 0,
         disappeared: 0,
@@ -2036,19 +2141,16 @@ function createRunner(opts) {
         started_at: null,
         finished_at: null,
         trigger: null,
+        scope: null,
       };
     }
-    return { ...row, running: running && row.status === 'running' };
+    return { ...row, running: running || row.status === 'running' };
   }
 
-  async function run(trigger) {
+  async function run(trigger, suburbList, scopeNames, id) {
     const now = opts.now ? opts.now() : new Date();
     const nowIso = aucklandIso(now);
     const snapDate = aucklandDate(now);
-    const info = db.prepare(`INSERT INTO oneroof_runs
-      (started_at, status, trigger, suburbs_total, message)
-      VALUES (?, 'running', ?, ?, ?)`).run(nowIso, trigger, suburbList.length, 'Starting');
-    const id = Number(info.lastInsertRowid);
     const progress = { done: 0, pages: 0, seen: 0, disappeared: 0, incomplete: 0 };
     const update = (message) => {
       db.prepare(`UPDATE oneroof_runs SET suburbs_done=?, pages_fetched=?, listings_seen=?, disappeared=?, message=? WHERE id=?`)
@@ -2079,6 +2181,8 @@ function createRunner(opts) {
       nowIso,
       snapDate,
       slugs: new Set(suburbList.map(suburb => suburb.slug)),
+      partial: suburbList.length < loadSuburbs().length,
+      scopeNames: scopeNames && scopeNames.length ? new Set(scopeNames) : null,
       polite: async () => {
         if (firstRequest) { firstRequest = false; return; }
         await sleep(delayMs);
@@ -2137,12 +2241,27 @@ function createRunner(opts) {
     }
   }
 
-  function start(trigger) {
+  function start(trigger, runOpts = {}) {
     if (inflight) return { started: false, done: inflight, status: status() };
+    let suburbList = defaultSuburbs;
+    let scopeNames = null;
+    let scope = defaultSuburbs.length === loadSuburbs().length ? 'All tracked suburbs' : defaultSuburbs.map(suburb => suburb.name).join(', ');
+    if (runOpts.suburbs && runOpts.suburbs.length) {
+      const resolved = resolveScanSuburbs(runOpts.suburbs);
+      if (resolved.error) return { started: false, error: resolved.error, status: status() };
+      suburbList = resolved.suburbs;
+      scopeNames = resolved.names;
+      scope = resolved.names.join(', ');
+    }
+    const now = opts.now ? opts.now() : new Date();
+    const info = db.prepare(`INSERT INTO oneroof_runs
+      (started_at, status, trigger, suburbs_total, message, scope)
+      VALUES (?, 'running', ?, ?, ?, ?)`).run(aucklandIso(now), trigger || 'manual', suburbList.length, 'Starting', scope);
+    const id = Number(info.lastInsertRowid);
     let release;
     const done = new Promise(resolve => { release = resolve; });
     inflight = done;
-    run(trigger || 'manual').then(result => {
+    run(trigger || 'manual', suburbList, scopeNames, id).then(result => {
       if (inflight === done) inflight = null;
       release(result);
     }, err => {
@@ -2164,7 +2283,7 @@ function createRunner(opts) {
     return timer;
   }
 
-  return { start, schedule, status, suburbs: suburbList };
+  return { start, schedule, status, suburbs: defaultSuburbs };
 }
 
 if (require.main === module) {
@@ -2198,7 +2317,10 @@ module.exports = {
   newBuildReason,
   staleListed,
   loadSuburbs,
+  resolveScanSuburbs,
   trackedSuburbs,
+  isLotAddress,
+  restoreVerifiedSold,
   labelForListing,
   suburbsCompatible,
   canonSuburb,

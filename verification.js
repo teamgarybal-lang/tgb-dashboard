@@ -295,10 +295,24 @@ function crawlActive(db, extra) {
 
 function applyVerdict(db, input) {
   const now = input.checked_at;
-  const previous = db.prepare('SELECT category FROM oneroof_listing_checks WHERE listing_url=?').get(input.listing_url);
+  const previous = db.prepare('SELECT * FROM oneroof_listing_checks WHERE listing_url=?').get(input.listing_url);
   const previousCategory = previous ? previous.category : null;
   let category = input.category;
   let conflict = input.conflict || null;
+  // A later check that finds nothing, fails, or is inconclusive is not new evidence.
+  // Keep the saved confirmed result and only record the attempt in the event log.
+  if (previousCategory && CONFIRMED.has(previousCategory) && !CONFIRMED.has(category)) {
+    db.prepare(`INSERT INTO oneroof_verification_events (
+      listing_url, run_id, category, previous_category, source_url, checked_at, evidence_excerpt, matched_address, matched_listing_id, conflict, note, actor
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      input.listing_url, input.run_id || null, previousCategory, previousCategory, input.source_url || null, now,
+      clip(input.evidence_excerpt, 180), clip(input.matched_address, 160), clip(input.matched_listing_id, 80),
+      previous.conflict || null,
+      clip(`Kept ${labelFor(previousCategory)}. Later check was ${labelFor(category)}${input.note ? ': ' + input.note : ''}.`, 240),
+      input.actor
+    );
+    return { category: previousCategory, conflict: previous.conflict || null, previous_category: previousCategory, preserved: true };
+  }
   if (previousCategory && CONFIRMED.has(previousCategory) && CONFIRMED.has(category) && previousCategory !== category) {
     conflict = `Conflict: saved result was ${labelFor(previousCategory)}, new evidence says ${labelFor(category)}. Left unverified.`;
     category = 'unverified';

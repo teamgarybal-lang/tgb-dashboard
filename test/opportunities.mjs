@@ -637,6 +637,21 @@ test('existing houses over 60 days or withdrawn stay, and new builds are exclude
   assert.equal(streets.includes('3 Recent Road'), false, '30-day existing house');
   assert.equal(streets.includes('4 Brand Road'), false, 'withdrawn new build');
   assert.equal(streets.includes('5 Plan Road'), false, '90-day new build');
+  const lot = home({
+    url: 'https://www.oneroof.co.nz/property/auckland/manurewa/lot-1-25-la-perouse/LOT',
+    street: 'Lot 1/25 La Perouse Street',
+    listing_text: 'Existing family home',
+  });
+  opportunities.saveSuburb(db, [lot], { ...when, searchSlug: slug, complete: false });
+  const afterLot = opportunities.queryOpportunities(db, {}, now);
+  assert.equal(afterLot.rows.some(row => row.street === 'Lot 1/25 La Perouse Street'), false, 'Lot address excluded');
+  const lotStored = db.prepare('SELECT excluded_reason, street FROM oneroof_listings WHERE url=?').get(lot.url);
+  assert.equal(lotStored.street, 'Lot 1/25 La Perouse Street');
+  assert.match(lotStored.excluded_reason, /Lot address/);
+  assert.equal(opportunities.newBuildReason({ street: '17/17 Barneys Farm Road', category: 'House' }, now), null);
+  assert.equal(opportunities.newBuildReason({ street: '2 Settled Road', listing_text: 'Brand new home, house and land package' }, now) != null, true);
+  assert.equal(opportunities.newBuildReason({ street: '8 Age Road', buildingAge: '2026', category: 'House' }, now), 'Build year 2026');
+  assert.equal(opportunities.newBuildReason({ street: '9 Land Road', isLandHome: true, category: 'House' }, now), 'OneRoof new house flag');
   assert.equal(opportunities.outreachPayload(db, now).outreach.some(row => row.street === '1 Old Road'), true);
   assert.equal(opportunities.outreachPayload(db, now).outreach.some(row => row.street === '4 Brand Road'), false);
   const stored = db.prepare('SELECT excluded_reason FROM oneroof_listings WHERE street=?').get('5 Plan Road');
@@ -646,6 +661,54 @@ test('existing houses over 60 days or withdrawn stay, and new builds are exclude
   assert.equal(opportunities.daysOnMarket(at('2026-10-10T12:00:00+13:00'), now) > 60, true);
   assert.equal(opportunities.staleListed(60), false);
   assert.equal(opportunities.staleListed(61), true);
+});
+
+test('a selected suburb run fetches only that suburb and reports progress', async () => {
+  const manurewa = opportunities.resolveScanSuburbs(['Manurewa']);
+  assert.equal(manurewa.error, undefined);
+  assert.deepEqual(manurewa.suburbs.map(row => row.slug), ['suburb_manurewa-manukau-city-679']);
+  const addison = opportunities.resolveScanSuburbs(['Addison']);
+  assert.deepEqual(addison.suburbs.map(row => row.slug), ['suburb_takanini-papakura-2919']);
+  assert.equal(opportunities.resolveScanSuburbs(['Not A Suburb']).error.includes('Unknown suburb'), true);
+
+  const calls = [];
+  const html = flightHtml([
+    ['41', {
+      street: '36 Ramwall Place', suburb: 'Manurewa', district: 'Manukau City',
+      shareLink: 'https://www.oneroof.co.nz/property/auckland/manurewa/36-ramwall-place/AAA',
+      priceBold: 'Asking price $900,000', priceSearch: '900000',
+      marketTime: Math.floor(Date.parse('2026-01-01T00:00:00+13:00') / 1000),
+      category: 'House',
+    }],
+    ['tot', { totals: 1, pageIndex: 1 }],
+  ]);
+  const db = memoryDb();
+  const runner = opportunities.createRunner({
+    db,
+    delayMs: 0,
+    sleep: async () => {},
+    log: () => {},
+    fetchImpl: async (url) => {
+      calls.push(String(url));
+      return { status: 200, text: async () => html, headers: { get: () => null } };
+    },
+  });
+  const started = runner.start('manual', { suburbs: ['Manurewa'] });
+  assert.equal(started.started, true);
+  assert.equal(started.status.running, true);
+  assert.equal(started.status.scope, 'Manurewa');
+  const result = await started.done;
+  assert.equal(result.status, 'ok', result.message);
+  assert.equal(result.suburbs_total, 1);
+  assert.equal(calls.some(url => url.includes('papakura') || url.includes('hingaia') || url.includes('papatoetoe')), false);
+  assert.equal(calls.filter(url => url.includes('suburb_manurewa-manukau-city-679_page_')).length, 1);
+  const finished = runner.status();
+  assert.equal(finished.running, false);
+  assert.equal(finished.status, 'ok');
+  assert.equal(finished.scope, 'Manurewa');
+  assert.equal(db.prepare('SELECT full_complete FROM oneroof_runs ORDER BY id DESC LIMIT 1').get().full_complete, 0);
+  const view = opportunities.queryOpportunities(db, { suburb: 'Manurewa' }, new Date('2026-12-10T05:00:00+13:00'));
+  assert.equal(view.rows.some(row => row.street === '36 Ramwall Place'), true);
 });
 
 test('a suburb scan reads every result page', async () => {
@@ -744,7 +807,13 @@ test('admins can open opportunities, export a row, and mark a match sold', async
     assert.equal(page.status, 200);
     assert.match(page.text, /Export CSV/);
     assert.match(page.text, /90\+ days/);
-    assert.match(page.text, /Run now/);
+    assert.match(page.text, /Run selected suburbs/);
+    assert.match(page.text, /Suburbs to sync/);
+    const noSuburb = await hit(app.base, '/api/admin/opportunities/run', {
+      method: 'POST', headers: admin, body: JSON.stringify({ suburbs: [] }),
+    });
+    assert.equal(noSuburb.status, 400);
+    assert.match(noSuburb.json.error, /suburb/i);
     const adminHome = await hit(app.base, '/admin', { headers: { cookie: admin.cookie } });
     assert.match(adminHome.text, /href="\/opportunities"/);
     const summary = await hit(app.base, '/api/admin/summary?view=week', { headers: { cookie: admin.cookie } });

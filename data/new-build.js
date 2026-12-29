@@ -7,13 +7,20 @@ const NEW_BUILD = {
   // Phrases in the listing teaser, brief, description, or price line.
   keywords: [
     'brand new',
+    'brand-new',
     'new build',
+    'new home',
+    'new homes',
     'newly built',
     'new construction',
     'off the plan',
     'off-the-plan',
+    'off the plans',
+    'off plans',
     'house and land',
     'house & land',
+    'house and land package',
+    'land and house',
     'turnkey',
     'under construction',
     'ccc issued',
@@ -28,7 +35,9 @@ const NEW_BUILD = {
     'new build',
     'new construction',
     'new home',
+    'new homes',
     'house and land',
+    'house & land',
   ],
   // Office or agency names that are builders or developers, not real estate brands.
   builders: [

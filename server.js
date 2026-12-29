@@ -92,6 +92,7 @@ CREATE INDEX IF NOT EXISTS board_listings_status ON board_listings(status, hidde
 }
 opportunities.migrate(db);
 verification.migrate(db);
+opportunities.restoreVerifiedSold(db);
 access.migrate(db);
 qr.migrate(db);
 const opportunityRuns = opportunities.createRunner({ db, log: (...parts) => console.log(...parts) });
@@ -1019,6 +1020,7 @@ app.get('/api/admin/opportunities', requireAdmin, (req, res) => {
     type: req.query.type || '',
     min_days: req.query.min_days,
     max_days: req.query.max_days,
+    suburbs: req.query.suburbs || '',
     sort: req.query.sort || 'days',
     dir: req.query.dir || 'desc',
   });
@@ -1137,7 +1139,12 @@ app.get('/api/admin/opportunities/status', requireAdmin, (req, res) => {
   res.json(opportunityRuns.status());
 });
 app.post('/api/admin/opportunities/run', requireAdmin, (req, res) => {
-  const job = opportunityRuns.start('manual');
+  const suburbs = req.body && Array.isArray(req.body.suburbs) ? req.body.suburbs.map(name => String(name || '').trim()).filter(Boolean) : null;
+  if (req.body && req.body.suburbs != null && !suburbs.length) {
+    return res.status(400).json({ error: 'Pick at least one suburb' });
+  }
+  const job = opportunityRuns.start('manual', suburbs ? { suburbs } : {});
+  if (job.error) return res.status(400).json({ error: job.error });
   if (!job.started) return res.status(409).json({ error: 'A collection is already running', run: opportunityRuns.status() });
   res.status(202).json({ ok: true, run: opportunityRuns.status() });
 });
